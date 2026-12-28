@@ -112,8 +112,7 @@ pub fn pins_disclosure(layout: &PinsLayout, tx: &Transaction) -> Result<Disclosu
     let w: Vec<&[u8]> = tx
         .input
         .first()
-        .map(|i| i.witness.iter().collect())
-        .unwrap_or_default();
+        .map_or_default(|i| i.witness.iter().collect());
     let Some((_, items)) = w.split_last() else {
         return Err(QsbError::Gate("no witness".into()));
     };
@@ -158,8 +157,7 @@ pub fn pins_signs(layout: &PinsLayout, tx: &Transaction, amount: u64) -> Result<
     let w: Vec<&[u8]> = tx
         .input
         .first()
-        .map(|i| i.witness.iter().collect())
-        .unwrap_or_default();
+        .map_or_default(|i| i.witness.iter().collect());
     let Some((script, items)) = w.split_last() else {
         return Err(QsbError::Gate("no witness".into()));
     };
@@ -302,8 +300,7 @@ pub fn verify_pins_as(
     let w: Vec<&[u8]> = tx
         .input
         .first()
-        .map(|i| i.witness.iter().collect())
-        .unwrap_or_default();
+        .map_or_default(|i| i.witness.iter().collect());
     let Some((script, items)) = w.split_last() else {
         return Err(QsbError::Gate("no witness".into()));
     };

@@ -473,8 +473,7 @@ impl LegacyPublic {
             st.push(Lab::Dummy(i));
             s.extend(num(st.pick(Lab::S(i), Lab::Sc(i))?));
             s.push(OP_PICK);
-            for k in 0..t {
-                let e = choice.subs[i - 1][k];
+            for (k, &e) in choice.subs[i - 1].iter().enumerate().take(t) {
                 s.extend(num(st.roll(Lab::Idx(i, k))?));
                 s.push(OP_ROLL);
                 let at = int(st.depth(Lab::C(e))?);

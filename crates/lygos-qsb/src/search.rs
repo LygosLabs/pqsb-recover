@@ -437,12 +437,25 @@ fn scan_prefix(
                             return (out, done_ranges);
                         }
                         // The cursor stops at `to` and never wraps.
-                        let Ok(a) = next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |a| {
-                            (a < to).then(|| a.saturating_add(chunk).min(to))
-                        }) else {
+                        let mut a = next.load(Ordering::Relaxed);
+                        let claimed = loop {
+                            if a >= to {
+                                break None;
+                            }
+                            let end = a.saturating_add(chunk).min(to);
+                            match next.compare_exchange_weak(
+                                a,
+                                end,
+                                Ordering::Relaxed,
+                                Ordering::Relaxed,
+                            ) {
+                                Ok(_) => break Some((a, end)),
+                                Err(cur) => a = cur,
+                            }
+                        };
+                        let Some((a, b)) = claimed else {
                             return (out, done_ranges);
                         };
-                        let b = a.saturating_add(chunk).min(to);
                         plan.run(job, a, b, &mut out);
                         done_ranges.push((a, b));
                         control.done.fetch_add(b - a, Ordering::Relaxed);
