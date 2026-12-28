@@ -90,7 +90,7 @@ jobs:
           STAGE="pqsb-recover-${GITHUB_REF_NAME}-${{ matrix.target }}"
           mkdir -p "dist/${STAGE}"
           cp "target/${{ matrix.target }}/release/pqsb-recover" "dist/${STAGE}/"
-          cp README.md LICENSE-MIT LICENSE-APACHE "dist/${STAGE}/"
+          cp README.md LICENSE "dist/${STAGE}/"
           tar -czf "dist/${STAGE}.tar.gz" -C dist "${STAGE}"
           rm -rf "dist/${STAGE}"
 
@@ -102,7 +102,7 @@ jobs:
           $stageDir = Join-Path "dist" $stage
           New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/pqsb-recover.exe" $stageDir
-          Copy-Item "README.md", "LICENSE-MIT", "LICENSE-APACHE" $stageDir
+          Copy-Item "README.md", "LICENSE" $stageDir
           Compress-Archive -Path $stageDir -DestinationPath "dist/$stage.zip" -Force
           Remove-Item -Recurse -Force $stageDir
 

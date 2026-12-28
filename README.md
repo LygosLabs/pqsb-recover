@@ -333,12 +333,7 @@ See [`SECURITY.md`](SECURITY.md) for the complete security model, seed handling 
 
 ## License
 
-Dual-licensed under either:
-
-- **MIT License** ([`LICENSE-MIT`](LICENSE-MIT))
-- **Apache License, Version 2.0** ([`LICENSE-APACHE`](LICENSE-APACHE))
-
-at your option.
+Licensed under the **MIT License** ([`LICENSE`](LICENSE)).
 
 Portions of `crates/lygos-qsb` are ported from Espresso Systems' Practical Quantum Safe Bitcoin reference implementation (MIT License).
 
