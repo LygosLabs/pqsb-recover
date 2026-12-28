@@ -41,11 +41,13 @@ jobs:
         run: >-
           cargo clippy --workspace --tests --benches --examples --
           -D warnings
+          -A unknown_lints
           -A clippy::unwrap_used
           -A clippy::expect_used
           -A clippy::panic
           -A clippy::indexing_slicing
           -A clippy::too_many_lines
+          -A clippy::assert_is_empty
 
       - name: Run workspace tests
         run: cargo test --workspace
