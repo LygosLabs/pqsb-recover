@@ -5,30 +5,38 @@
 //! memory for the session), multi-kind vault discovery, human-verifiable
 //! transaction review, CPU spend grinding, and broadcast.
 
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::AtomicBool;
 
 use bitcoin::hashes::{sha256, Hash as _};
-use bitcoin::{Address, Script, ScriptBuf};
-use lygos_qsb::kind::{Family, LockKind};
+use bitcoin::{Address, Script, ScriptBuf, Transaction};
+use lygos_qsb::kind::{Family, LockKind, VaultLock};
 use lygos_qsb::search::Control;
-use lygos_qsb::spend::{is_payment_destination, SpendMode};
+use lygos_qsb::spend::{is_payment_destination, Funding, SpendMode};
 use lygos_qsb::Network;
 
-use crate::chain::{ChainBackend, SlipstreamRelay};
+use crate::chain::{ChainBackend, ChainUtxo, SlipstreamRelay};
 use crate::cli::{
-    build_relay_if_needed, format_seed_loaded_line, parse_kinds_csv, print_spend_result_styled,
+    build_relay_if_needed, build_signed_spend_entry, format_fee_snapshot, format_seed_loaded_line,
+    is_raw_hex_path, parse_kinds_csv, print_spend_result_styled, reject_online_flags_for_offline,
     render_review_card_for_spend, render_scan_report_styled, Cli, RecoverArgs,
 };
 use crate::error::{RecoverError, Result};
 use crate::gpu::{self, GpuSession, GpuStatus};
 use crate::ledger::LocalLedger;
+use crate::qr;
 use crate::scan::{
     scan_vaults_with_progress, DiscoveredVault, ScanOptions, ScanReport, VaultStatus,
 };
 use crate::seed::{SeedMaterial, SeedSource};
 use crate::spend::{execute_prepared_spend, prepare_spend, PreparedSpend, SpendRequest};
 use crate::ui::{self, GrindProgressConfig, ScanSpinner, Style};
+use crate::watch::{
+    lock_public_fields, write_raw_tx_hex_atomic, FeeSnapshot, OfflineUtxoBundle, OfflineUtxoFile,
+    SignedSpendEntry, SignedSpendFile, SIGNED_SPEND_VERSION,
+};
 
 /// Exclusive upper bound on derivation spec v1 vault indices (`2^31`).
 const MAX_VAULT_INDEX_EXCLUSIVE: u32 = 1 << 31;
@@ -36,8 +44,11 @@ const MAX_VAULT_INDEX_EXCLUSIVE: u32 = 1 << 31;
 /// Additional indices scanned when the user opts to scan deeper.
 const DEEPER_SCAN_STEP: u32 = 40;
 
-/// Upper sanity cap on manually entered custom fee rates (sat/vB).
+/// Upper sanity cap on manually entered or snapshotted fee rates (sat/vB).
 const MAX_CUSTOM_FEE_RATE: u64 = 10_000;
+
+/// Maximum absolute fee (0.05 BTC) permitted for auto-selected / snapshotted fees without explicit custom override.
+const MAX_AUTO_FEE_SATS: u64 = 5_000_000;
 
 /// Minimum dust limit for the smallest standard change output type (P2WPKH = 294 sats).
 const MIN_STANDARD_CHANGE_DUST_SATS: u64 = 294;
@@ -73,6 +84,10 @@ pub fn run_wizard(
     control: &Control,
     search_active: &AtomicBool,
 ) -> Result<()> {
+    if let Some(offline_path) = &args.offline_utxo {
+        return run_offline_wizard(cli, args, offline_path, control, search_active);
+    }
+
     if cli.json || cli.seed_stdin || !ui::is_interactive_tty() {
         return Err(RecoverError::InvalidInput(
             "guided recovery wizard requires an interactive terminal and cannot be used with --json or --seed-stdin; use scriptable subcommands instead (`pqsb-recover scan`, `pqsb-recover spend`, `pqsb-recover broadcast`)"
@@ -146,6 +161,927 @@ pub fn run_wizard(
     };
 
     run_recovery_loop(&mut session, &mut remaining)
+}
+
+#[derive(Clone)]
+struct VerifiedOfflineVault {
+    entry: OfflineUtxoFile,
+    vault: DiscoveredVault,
+}
+
+struct OfflineWizardSession<'a> {
+    cli: &'a Cli,
+    args: &'a RecoverArgs,
+    network: Network,
+    bundle_fee_rates: Option<FeeSnapshot>,
+    ledger: &'a mut LocalLedger,
+    seed: &'a SeedMaterial,
+    gpu_session: &'a GpuSession,
+    stderr_style: Style,
+    stdout_style: Style,
+    control: &'a Control,
+    search_active: &'a AtomicBool,
+}
+
+struct SavedOfflineOutput {
+    path: PathBuf,
+    sha256: String,
+    is_raw_hex: bool,
+}
+
+struct OfflineOutputTracker {
+    path: Option<PathBuf>,
+    prompted: bool,
+    last_saved: Option<SavedOfflineOutput>,
+}
+
+fn run_offline_wizard(
+    cli: &Cli,
+    args: &RecoverArgs,
+    offline_path: &Path,
+    control: &Control,
+    search_active: &AtomicBool,
+) -> Result<()> {
+    reject_online_flags_for_offline(
+        cli,
+        args.slipstream_url.as_deref(),
+        args.slipstream_api_key_env.as_deref(),
+    )?;
+
+    if cli.json || cli.seed_stdin || !ui::is_interactive_tty() {
+        return Err(RecoverError::InvalidInput(
+            "offline guided recovery wizard requires an interactive terminal and cannot be used with --json or --seed-stdin; use `pqsb-recover spend --offline-utxo <PATH> ...` instead"
+                .to_owned(),
+        ));
+    }
+
+    let bundle = OfflineUtxoBundle::read_any(offline_path)?;
+    let network = Network::from_label(&bundle.network)?;
+    if let Some(explicit) = cli.network.map(Network::from).filter(|&net| net != network) {
+        return Err(RecoverError::NetworkMismatch(format!(
+            "offline UTXO file '{}' is for {network}, but --network requested {explicit}",
+            offline_path.display()
+        )));
+    }
+
+    let stderr_style = cli.stderr_style();
+    let stdout_style = cli.stdout_style();
+    let gpu_session = gpu::init_gpu(cli.no_gpu);
+
+    print_offline_wizard_banner(
+        cli,
+        network,
+        offline_path,
+        &bundle,
+        gpu_session.status(),
+        stderr_style,
+    );
+
+    let seed = load_wizard_seed(cli)?;
+    eprintln!("{}\n", format_seed_loaded_line(&seed, stderr_style));
+
+    let mut ledger = cli.open_ledger()?;
+    warn_existing_ledger_state(&ledger, network, stderr_style);
+
+    let mut spendable = load_verified_offline_spendable(
+        &bundle,
+        network,
+        &seed,
+        &ledger,
+        cli.quiet,
+        stderr_style,
+        stdout_style,
+    )?;
+    if spendable.is_empty() {
+        return Ok(());
+    }
+
+    let mut session = OfflineWizardSession {
+        cli,
+        args,
+        network,
+        bundle_fee_rates: bundle.suggested_fee_rates,
+        ledger: &mut ledger,
+        seed: &seed,
+        gpu_session: &gpu_session,
+        stderr_style,
+        stdout_style,
+        control,
+        search_active,
+    };
+
+    run_offline_signing_loop(&mut session, &mut spendable)
+}
+
+fn load_verified_offline_spendable(
+    bundle: &OfflineUtxoBundle,
+    network: Network,
+    seed: &SeedMaterial,
+    ledger: &LocalLedger,
+    quiet: bool,
+    stderr_style: Style,
+    stdout_style: Style,
+) -> Result<Vec<VerifiedOfflineVault>> {
+    let (verified, mismatched) =
+        verify_offline_bundle_entries(bundle, network, seed.slip21_key(), ledger)?;
+
+    for mismatch in &mismatched {
+        eprintln!(
+            "{} {mismatch}",
+            stderr_style.yellow_bold("WARNING (seed mismatch, skipped):")
+        );
+    }
+
+    if verified.is_empty() {
+        return Err(RecoverError::SafetyCheck(
+            "none of the UTXOs in the offline bundle match the loaded seed/passphrase (check your BIP-32 master fingerprint and passphrase)"
+                .to_owned(),
+        ));
+    }
+
+    let report = ScanReport {
+        network,
+        backend: "offline-utxo".to_owned(),
+        vaults_checked: verified.len(),
+        vaults: verified.iter().map(|v| v.vault.clone()).collect(),
+    };
+    render_scan_report_styled(&report, false, quiet, stdout_style, None, false)?;
+
+    let spendable: Vec<VerifiedOfflineVault> = verified
+        .into_iter()
+        .filter(|v| v.vault.status == VaultStatus::Funded)
+        .collect();
+
+    if spendable.is_empty() {
+        eprintln!(
+            "\n{}",
+            stderr_style.yellow(
+                "No spendable (unburned) offline vaults remain in this bundle. Exiting offline wizard."
+            )
+        );
+    }
+
+    Ok(spendable)
+}
+
+fn print_offline_wizard_banner(
+    cli: &Cli,
+    network: Network,
+    offline_path: &Path,
+    bundle: &OfflineUtxoBundle,
+    gpu_status: &GpuStatus,
+    style: Style,
+) {
+    let version = env!("CARGO_PKG_VERSION");
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let sha_accel = ui::cpu_sha256_acceleration();
+    let gpu_suffix = match gpu_status {
+        GpuStatus::Active { .. } | GpuStatus::DisabledByFlag | GpuStatus::Unavailable { .. } => {
+            format!(" | GPU: {}", gpu_status.label())
+        }
+        GpuStatus::UnsupportedPlatform => String::new(),
+    };
+
+    eprintln!(
+        "{}",
+        style.white_bold(&format!(
+            "pqsb-recover v{version} — OFFLINE AIR-GAPPED RECOVERY (ZERO NETWORK CALLS)"
+        ))
+    );
+    eprintln!(
+        "{}",
+        style.dim(&format!(
+            "CPU: {cores} core(s) | SHA-256: {sha_accel}{gpu_suffix}"
+        ))
+    );
+    eprintln!(
+        "{} {} | Loaded: {} ({} vault entry/entries)",
+        style.bold("Network:"),
+        style.network_badge(network),
+        offline_path.display(),
+        bundle.utxos.len(),
+    );
+    if let Some(fees) = bundle.suggested_fee_rates {
+        if let Some(valid) = validate_fee_snapshot(fees) {
+            eprintln!(
+                "{} {}",
+                style.bold("Snapshotted fees:"),
+                format_fee_snapshot(valid),
+            );
+        } else {
+            eprintln!(
+                "{} {}",
+                style.yellow_bold("Snapshotted fees:"),
+                style
+                    .yellow("ignored (out of valid 1..=10,000 sat/vB range; custom rate required)"),
+            );
+        }
+    }
+    eprintln!(
+        "{} {}",
+        style.red_bold("SAFETY:"),
+        style.yellow(
+            "Every PQSB vault is strictly ONE-TIME. Never re-spend or re-fund a spent vault."
+        )
+    );
+    if cli.no_state || cli.state_file.is_none() {
+        eprintln!(
+            "\n{} {}",
+            style.yellow_bold("LIVE-USB / TAILS NOTICE:"),
+            style.yellow(
+                "Default state lives in RAM on Tails/Live USBs and is wiped on reboot. Pass `--state-file /path/to/offline-usb/pqsb-state.json` on a dedicated offline USB so one-time burn records survive reboot."
+            )
+        );
+    }
+    eprintln!();
+}
+
+fn verify_offline_bundle_entries(
+    bundle: &OfflineUtxoBundle,
+    network: Network,
+    slip21_key: &[u8; 32],
+    ledger: &LocalLedger,
+) -> Result<(Vec<VerifiedOfflineVault>, Vec<String>)> {
+    let mut verified = Vec::new();
+    let mut mismatched = Vec::new();
+
+    for entry in &bundle.utxos {
+        let kind = LockKind::from_id(&entry.kind)?;
+        let lock = VaultLock::derive(slip21_key, network, kind, entry.index)?;
+        let (address, expected_spk, script_hash, _, _) = lock_public_fields(&lock, network)?;
+
+        let raw_tx = hex::decode(&entry.funding_tx_hex).map_err(|e| {
+            RecoverError::InvalidInput(format!(
+                "invalid funding_tx_hex for {}/{}: {e}",
+                entry.kind, entry.index
+            ))
+        })?;
+        let funding_tx: Transaction = bitcoin::consensus::deserialize(&raw_tx).map_err(|e| {
+            RecoverError::InvalidInput(format!(
+                "failed to deserialize funding tx for {}/{}: {e}",
+                entry.kind, entry.index
+            ))
+        })?;
+        let funding = Funding::from_tx(&funding_tx, entry.funding_vout)?;
+
+        if funding.script_pubkey() != expected_spk.as_slice() {
+            mismatched.push(format!(
+                "{} #{} ({}:{}) does not match the loaded seed/passphrase (scriptPubKey mismatch)",
+                entry.kind,
+                entry.index,
+                funding.outpoint().txid,
+                funding.outpoint().vout,
+            ));
+            continue;
+        }
+
+        let locally_burned = ledger
+            .find_spent(network, kind, entry.index, &script_hash)
+            .is_some();
+        let is_burned = entry.spent_txo_count > 0 || locally_burned;
+
+        let mut warnings = Vec::new();
+        let status = if is_burned {
+            warnings.push(
+                "Vault has prior spend(s) — DO NOT SPEND AGAIN (PQSB vaults are strictly one-time)."
+                    .to_owned(),
+            );
+            VaultStatus::BurnedWithDust
+        } else {
+            if !entry.history_known {
+                warnings.push(
+                    "Offline UTXO has unknown spend history (history_known=false, e.g. Bitcoin Core scantxoutset); independently confirm this vault was never spent."
+                        .to_owned(),
+                );
+            }
+            VaultStatus::Funded
+        };
+
+        let vault = DiscoveredVault {
+            kind,
+            index: entry.index,
+            address,
+            script_hash,
+            status,
+            balance_sats: funding.amount(),
+            utxos: vec![ChainUtxo {
+                txid: funding.outpoint().txid,
+                vout: funding.outpoint().vout,
+                value: funding.amount(),
+                confirmed: true,
+                block_height: None,
+            }],
+            spent_txo_count: entry.spent_txo_count,
+            locally_burned,
+            history_known: entry.history_known,
+            warnings,
+        };
+
+        verified.push(VerifiedOfflineVault {
+            entry: entry.clone(),
+            vault,
+        });
+    }
+
+    Ok((verified, mismatched))
+}
+
+fn run_offline_signing_loop(
+    session: &mut OfflineWizardSession<'_>,
+    spendable: &mut Vec<VerifiedOfflineVault>,
+) -> Result<()> {
+    let mut signed_spends: Vec<SignedSpendEntry> = Vec::new();
+    let mut tracker = OfflineOutputTracker {
+        path: session.args.out.clone(),
+        prompted: session.args.out.is_some(),
+        last_saved: None,
+    };
+
+    if spendable.len() > 1 {
+        if let Some(out_path) = session.args.out.as_deref().filter(|p| is_raw_hex_path(p)) {
+            eprintln!(
+                "\n{} {} is a single-transaction raw hex path; signing more than one vault will upgrade output to a verified .json SignedSpendFile.",
+                session.stderr_style.yellow_bold("Note:"),
+                out_path.display(),
+            );
+        }
+    }
+
+    while !spendable.is_empty() {
+        let vault_list: Vec<DiscoveredVault> = spendable.iter().map(|v| v.vault.clone()).collect();
+        let Some(picked_idx) = select_vault_index_from_list(&vault_list, session.stderr_style)?
+        else {
+            break;
+        };
+        let Some(selected) = spendable.get(picked_idx).cloned() else {
+            continue;
+        };
+
+        if let Some(entry) = sign_single_offline_vault(session, &selected)? {
+            let signed_tx_hex = entry.raw_tx_hex.clone();
+            let entry_kind = entry.kind.clone();
+            let qr_label = format!("{} #{}", entry.kind, entry.index);
+            signed_spends.push(entry);
+
+            if picked_idx < spendable.len() {
+                spendable.remove(picked_idx);
+            }
+
+            persist_offline_wizard_spends(
+                session.network,
+                &signed_spends,
+                &signed_tx_hex,
+                &mut tracker,
+                session.stderr_style,
+            )?;
+
+            maybe_display_offline_bbqr(
+                session.args.qr,
+                &entry_kind,
+                &signed_tx_hex,
+                &qr_label,
+                session.stderr_style,
+            )?;
+
+            if session.control.is_cancelled() {
+                return Err(RecoverError::Cancelled);
+            }
+
+            if !spendable.is_empty() {
+                eprintln!();
+                match ui::confirm_default_no(
+                    "Sign another offline vault in this session?",
+                    session.stderr_style,
+                ) {
+                    Ok(true) => {}
+                    Ok(false) | Err(RecoverError::Cancelled) => break,
+                    Err(err) => return Err(err),
+                }
+            }
+        } else if session.control.is_cancelled() {
+            return Err(RecoverError::Cancelled);
+        }
+    }
+
+    print_offline_wizard_summary(
+        session.cli,
+        session.network,
+        &signed_spends,
+        tracker.last_saved.as_ref(),
+        session.stdout_style,
+    );
+    Ok(())
+}
+
+fn validate_fee_snapshot(snapshot: FeeSnapshot) -> Option<FeeSnapshot> {
+    let valid_rate = |r: u64| (1..=MAX_CUSTOM_FEE_RATE).contains(&r);
+    if valid_rate(snapshot.fast_1b)
+        && valid_rate(snapshot.medium_3b)
+        && valid_rate(snapshot.economy_6b)
+    {
+        Some(snapshot)
+    } else {
+        None
+    }
+}
+
+fn check_offline_fee_ceiling(
+    rate_sat_vb: u64,
+    fee_sats: u64,
+    input_sats: u64,
+    is_from_snapshot: bool,
+) -> Result<()> {
+    if !is_from_snapshot {
+        return Ok(());
+    }
+    if rate_sat_vb > MAX_CUSTOM_FEE_RATE
+        || fee_sats > MAX_AUTO_FEE_SATS
+        || fee_sats.saturating_mul(10) > input_sats
+    {
+        return Err(RecoverError::SafetyCheck(format!(
+            "Snapshotted fee rate ({rate_sat_vb} sat/vB => {} sats) exceeds the auto-fee safety ceiling (max {} sat/vB, 0.05 BTC, or 10% of vault balance). Re-select this vault and choose [4] Custom sat/vB to override explicitly.",
+            ui::format_sats_commas(fee_sats),
+            ui::format_sats_commas(MAX_CUSTOM_FEE_RATE),
+        )));
+    }
+    Ok(())
+}
+
+fn collect_offline_spend_request(
+    session: &OfflineWizardSession<'_>,
+    selected: &VerifiedOfflineVault,
+    allow_unknown_history: bool,
+) -> Result<Option<(SpendRequest, u64, bool)>> {
+    let style = session.stderr_style;
+    let vault = &selected.vault;
+
+    let PromptStep::Value((destination, dest_spk)) = prompt_validated_address(
+        "Destination Bitcoin address (or 'q' to go back): ",
+        "destination",
+        session.network,
+        vault,
+        style,
+    )?
+    else {
+        return Ok(None);
+    };
+
+    let PromptStep::Value((send_sats, change_address)) =
+        prompt_sweep_or_partial(session.network, vault, &dest_spk, style)?
+    else {
+        return Ok(None);
+    };
+
+    let fee_snapshot = selected
+        .entry
+        .suggested_fee_rates
+        .or(session.bundle_fee_rates);
+    let PromptStep::Value((fee_rate_sat_vb, is_from_snapshot)) =
+        prompt_offline_fee_selection(fee_snapshot, style)?
+    else {
+        return Ok(None);
+    };
+
+    let PromptStep::Value(spend_mode) = prompt_spend_mode(vault.kind.family(), style)? else {
+        return Ok(None);
+    };
+
+    Ok(Some((
+        SpendRequest {
+            network: session.network,
+            kind: vault.kind,
+            index: vault.index,
+            destination,
+            change_address,
+            send_sats,
+            fee_rate_sat_vb: Some(fee_rate_sat_vb),
+            fee_sats: None,
+            target_blocks: 3,
+            mode: spend_mode,
+            vout_filter: vault.utxos.first().map(|u| (u.txid, u.vout)),
+            threads: session.args.threads,
+            no_gpu: session.cli.no_gpu,
+            dry_run: true,
+            allow_burned_override: false,
+            allow_multi_utxo_override: false,
+            allow_unknown_history_override: allow_unknown_history,
+            allow_high_fee_override: false,
+            offline_utxo: Some(selected.entry.clone()),
+            save_offline_utxo_to: None,
+        },
+        fee_rate_sat_vb,
+        is_from_snapshot,
+    )))
+}
+
+fn sign_single_offline_vault(
+    session: &mut OfflineWizardSession<'_>,
+    selected: &VerifiedOfflineVault,
+) -> Result<Option<SignedSpendEntry>> {
+    let style = session.stderr_style;
+    let vault = &selected.vault;
+
+    eprintln!(
+        "\n{} {} #{} ({})",
+        style.white_bold("Preparing OFFLINE spend for"),
+        style.bold(vault.kind.id()),
+        vault.index,
+        ui::format_sats_btc(vault.balance_sats),
+    );
+
+    let Some(allow_unknown_history) = confirm_unknown_history(vault, style)? else {
+        return Ok(None);
+    };
+
+    let Some((req, fee_rate_sat_vb, is_from_snapshot)) =
+        collect_offline_spend_request(session, selected, allow_unknown_history)?
+    else {
+        return Ok(None);
+    };
+
+    let prepared = match prepare_spend(session.seed.slip21_key(), &req, None, None, session.ledger)
+    {
+        Ok(prepared) => prepared,
+        Err(
+            err @ (RecoverError::SafetyCheck(_)
+            | RecoverError::InvalidInput(_)
+            | RecoverError::NetworkMismatch(_)
+            | RecoverError::VaultBurned(_)),
+        ) => {
+            eprintln!(
+                "\n{} {err}",
+                style.red_bold("Cannot prepare offline spend:")
+            );
+            eprintln!(
+                "{}",
+                style.dim("Returning to vault selection (seed remains loaded).")
+            );
+            return Ok(None);
+        }
+        Err(err) => return Err(err),
+    };
+
+    if let Err(err) = check_offline_fee_ceiling(
+        fee_rate_sat_vb,
+        prepared.review().fee_sats,
+        prepared.review().input_sats,
+        is_from_snapshot,
+    ) {
+        drop(prepared);
+        eprintln!(
+            "\n{} {err}",
+            style.red_bold("Cannot prepare offline spend:")
+        );
+        eprintln!(
+            "{}",
+            style.dim("Returning to vault selection (seed remains loaded).")
+        );
+        return Ok(None);
+    }
+
+    confirm_and_execute_offline_spend(session, vault, prepared)
+}
+
+fn confirm_and_execute_offline_spend(
+    session: &mut OfflineWizardSession<'_>,
+    vault: &DiscoveredVault,
+    prepared: PreparedSpend,
+) -> Result<Option<SignedSpendEntry>> {
+    let style = session.stderr_style;
+    let prepared_script_hash = prepared.review().script_hash.clone();
+    let gpu_summary = session.gpu_session.active_summary();
+    let card = render_review_card_for_spend(prepared.review(), gpu_summary.as_deref(), style);
+    eprintln!("\n{card}\n");
+
+    if !ui::confirm_default_no(
+        "Grind and sign ONE-TIME PQSB spend (offline, no broadcast)? [y/N]: ",
+        style,
+    )? {
+        drop(prepared);
+        eprintln!("{}", style.yellow("Spend cancelled (vault untouched)."));
+        return Ok(None);
+    }
+
+    let progress_cfg = GrindProgressConfig {
+        enabled: !session.cli.quiet,
+        style,
+        kind: vault.kind,
+        index: vault.index,
+        mode: prepared.review().spend_mode,
+        threads: prepared.review().threads,
+        gpu_active: session.gpu_session.is_active(),
+        resumed_tries: prepared.resume_done(),
+        done_before: session.control.done(),
+        search_active: Some(session.search_active),
+    };
+
+    let result = ui::with_grind_progress(progress_cfg, session.control, || {
+        execute_prepared_spend(
+            prepared,
+            None,
+            None,
+            session.ledger,
+            session.control,
+            Some(session.search_active),
+        )
+    })?;
+
+    eprintln!();
+    print_spend_result_styled(&result, session.stdout_style);
+
+    let entry = build_signed_spend_entry(&result, prepared_script_hash)?;
+    Ok(Some(entry))
+}
+
+fn prompt_custom_offline_fee(style: Style) -> Result<PromptStep<(u64, bool)>> {
+    match prompt_custom_fee_rate(style)? {
+        PromptStep::Back => Ok(PromptStep::Back),
+        PromptStep::Value(choice) => Ok(PromptStep::Value((
+            choice.fee_rate_sat_vb.unwrap_or(1),
+            false,
+        ))),
+    }
+}
+
+fn prompt_offline_fee_selection(
+    snapshot: Option<FeeSnapshot>,
+    style: Style,
+) -> Result<PromptStep<(u64, bool)>> {
+    let Some(raw) = snapshot else {
+        eprintln!(
+            "\n{}",
+            style.yellow("No snapshotted fee rates in offline UTXO file; enter a custom fee rate.")
+        );
+        return prompt_custom_offline_fee(style);
+    };
+    let Some(snap) = validate_fee_snapshot(raw) else {
+        eprintln!(
+            "\n{}",
+            style.yellow(
+                "Invalid snapshotted fee rates in offline UTXO file (must be 1..=10,000 sat/vB); enter a custom fee rate."
+            )
+        );
+        return prompt_custom_offline_fee(style);
+    };
+
+    eprintln!(
+        "\n{}",
+        style.bold("Select fee priority (snapshotted online):")
+    );
+    eprintln!(
+        "  [1] Fast (~1 block: {} sat/vB)  [2] Medium (~3 blocks: {} sat/vB, default)  [3] Economy (~6 blocks: {} sat/vB)  [4] Custom sat/vB",
+        snap.fast_1b, snap.medium_3b, snap.economy_6b,
+    );
+
+    loop {
+        let answer = ui::prompt_line("Fee priority [2] (or 'q' to go back): ")?;
+        let trimmed = answer.trim();
+        if trimmed.eq_ignore_ascii_case("q") || trimmed.eq_ignore_ascii_case("quit") {
+            return Ok(PromptStep::Back);
+        }
+        if trimmed == "1" {
+            return Ok(PromptStep::Value((snap.fast_1b, true)));
+        }
+        if trimmed.is_empty() || trimmed == "2" {
+            return Ok(PromptStep::Value((snap.medium_3b, true)));
+        }
+        if trimmed == "3" {
+            return Ok(PromptStep::Value((snap.economy_6b, true)));
+        }
+        if trimmed == "4" {
+            return prompt_custom_offline_fee(style);
+        }
+        eprintln!("  {}", style.yellow("Enter 1, 2, 3, 4, or 'q'."));
+    }
+}
+
+fn resolve_promoted_json_path(hex_path: &Path) -> Result<PathBuf> {
+    let primary = hex_path.with_extension("json");
+    if !primary.exists() {
+        return Ok(primary);
+    }
+
+    let stem = hex_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("signed");
+    let parent = hex_path.parent().unwrap_or_else(|| Path::new(""));
+    for suffix in 1u32..=1_000 {
+        let file_name = if suffix == 1 {
+            format!("{stem}-bundle.json")
+        } else {
+            format!("{stem}-bundle-{suffix}.json")
+        };
+        let candidate = if parent.as_os_str().is_empty() {
+            PathBuf::from(file_name)
+        } else {
+            parent.join(file_name)
+        };
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+
+    Err(RecoverError::SafetyCheck(format!(
+        "cannot promote '{}' to .json: '{}' and fallback bundle paths already exist on disk",
+        hex_path.display(),
+        primary.display()
+    )))
+}
+
+fn persist_offline_wizard_spends(
+    network: Network,
+    signed_spends: &[SignedSpendEntry],
+    latest_raw_tx_hex: &str,
+    tracker: &mut OfflineOutputTracker,
+    style: Style,
+) -> Result<()> {
+    if !tracker.prompted {
+        tracker.prompted = true;
+        let answer = ui::prompt_line(
+            "Save signed transaction bundle to path (e.g. signed.json, Enter to skip file): ",
+        )?;
+        let trimmed = answer.trim();
+        if !trimmed.is_empty() {
+            tracker.path = Some(PathBuf::from(trimmed));
+        }
+    }
+
+    let Some(target_path) = tracker.path.clone() else {
+        return Ok(());
+    };
+
+    if is_raw_hex_path(&target_path) && signed_spends.len() == 1 {
+        let sha256 = write_raw_tx_hex_atomic(&target_path, latest_raw_tx_hex)?;
+        eprintln!(
+            "\n{} {} (SHA-256: {sha256})",
+            style.green_bold("Saved raw signed transaction:"),
+            target_path.display(),
+        );
+        tracker.last_saved = Some(SavedOfflineOutput {
+            path: target_path,
+            sha256,
+            is_raw_hex: true,
+        });
+        return Ok(());
+    }
+
+    let promoted_from_hex = is_raw_hex_path(&target_path);
+    let primary_json = target_path.with_extension("json");
+    let bundle_path = if promoted_from_hex {
+        resolve_promoted_json_path(&target_path)?
+    } else {
+        target_path.clone()
+    };
+
+    let signed_file = SignedSpendFile {
+        version: SIGNED_SPEND_VERSION,
+        network: network.label().to_owned(),
+        spends: signed_spends.to_vec(),
+    };
+    let sha256 = signed_file.write_to_atomic(&bundle_path)?;
+
+    if promoted_from_hex {
+        if bundle_path != primary_json {
+            eprintln!(
+                "\n{} Existing {} was preserved; writing multi-spend SignedSpendFile to {}.",
+                style.yellow_bold("Note:"),
+                primary_json.display(),
+                bundle_path.display(),
+            );
+        }
+        let old_session_hex = tracker
+            .last_saved
+            .as_ref()
+            .filter(|prev| prev.is_raw_hex && prev.path == target_path && prev.path != bundle_path)
+            .map(|prev| prev.path.clone());
+        if let Some(old_hex_path) = old_session_hex {
+            let _ = fs::remove_file(&old_hex_path);
+            eprintln!(
+                "{} Replaced single-spend {} with multi-spend verified SignedSpendFile {}.",
+                style.yellow_bold("Upgraded output:"),
+                old_hex_path.display(),
+                bundle_path.display(),
+            );
+        }
+        tracker.path = Some(bundle_path.clone());
+    }
+
+    eprintln!(
+        "\n{} {} ({} spend(s) | SHA-256: {sha256})",
+        style.green_bold("Saved verified SignedSpendFile:"),
+        bundle_path.display(),
+        signed_spends.len(),
+    );
+    tracker.last_saved = Some(SavedOfflineOutput {
+        path: bundle_path,
+        sha256,
+        is_raw_hex: false,
+    });
+    Ok(())
+}
+
+fn maybe_display_offline_bbqr(
+    force_qr: bool,
+    kind: &str,
+    raw_tx_hex: &str,
+    label: &str,
+    style: Style,
+) -> Result<()> {
+    let is_legacy = kind == "legacy-124";
+    if is_legacy && !force_qr {
+        eprintln!(
+            "\n{} legacy-124 spends are nonstandard and must be submitted to a miner via signed.json / MARA Slipstream rather than Sparrow/Nunchuk QR.",
+            style.dim("Note:"),
+        );
+        return Ok(());
+    }
+    let show = force_qr
+        || ui::confirm_default_no(
+            "Display BBQr (B$2T) terminal QR for this transaction?",
+            style,
+        )?;
+    if !show {
+        return Ok(());
+    }
+    if is_legacy {
+        eprintln!(
+            "\n{} legacy-124 spends are nonstandard (~10 KB bare script) and cannot be broadcast via Sparrow/Nunchuk P2P; submit to a miner via signed.json / MARA Slipstream.",
+            style.yellow_bold("WARNING:"),
+        );
+    }
+    let raw_bytes = hex::decode(raw_tx_hex).map_err(|e| {
+        RecoverError::SafetyCheck(format!("internal raw_tx_hex decode failed: {e}"))
+    })?;
+    qr::display_bbqr_tx_styled(
+        &raw_bytes,
+        label,
+        ui::is_interactive_tty(),
+        style.is_enabled(),
+    )
+}
+
+fn print_offline_wizard_summary(
+    cli: &Cli,
+    network: Network,
+    signed_spends: &[SignedSpendEntry],
+    last_saved: Option<&SavedOfflineOutput>,
+    style: Style,
+) {
+    if signed_spends.is_empty() {
+        eprintln!("{}", style.dim("No offline spends signed. Exiting wizard."));
+        return;
+    }
+
+    println!();
+    println!(
+        "{}",
+        style.green_bold(&format!(
+            "Offline Signing Session Complete ({} transaction(s) signed)",
+            signed_spends.len()
+        ))
+    );
+
+    if let Some(saved) = last_saved {
+        let quoted = ui::shell_quote_path(&saved.path);
+        println!("  {} {}", style.bold("Saved file:"), saved.path.display());
+        println!("  {} {}", style.bold("SHA-256:   "), saved.sha256);
+
+        let online_cmd = if saved.is_raw_hex {
+            let kind = signed_spends.first().map_or("tags-80", |s| s.kind.as_str());
+            format!(
+                "pqsb-recover --network {} broadcast --kind {kind} --raw-tx {quoted}",
+                network.label()
+            )
+        } else {
+            format!("pqsb-recover broadcast --file {quoted}")
+        };
+        println!(
+            "\n{}\n  {online_cmd}",
+            style.white_bold("Broadcast on the online machine (seedless):")
+        );
+        if signed_spends.iter().any(|s| s.kind == "legacy-124") {
+            println!(
+                "  {}",
+                style.dim(
+                    "Note: includes legacy-124 nonstandard spend(s) — add --slipstream-url / --slipstream-api-key-env for MARA Slipstream."
+                )
+            );
+        }
+    }
+
+    let ledger_reminder = match (&cli.state_file, cli.no_state) {
+        (_, true) => "Burn ledger was disabled (--no-state); record burned vault indices offline and NEVER re-spend them.".to_owned(),
+        (Some(path), false) => format!(
+            "Run `sync` and keep {} archived offline (never delete, roll back, or connect to an online machine).",
+            path.display()
+        ),
+        (None, false) => "Keep your local burn ledger (~/.pqsb-recover/state.json) backed up offline — on Tails/Live USBs, copy it to an offline-only USB before shutting down.".to_owned(),
+    };
+    println!(
+        "\n{} {ledger_reminder}",
+        style.yellow_bold("Burn ledger reminder:")
+    );
 }
 
 fn print_wizard_banner(style: Style, gpu_status: &GpuStatus) {
@@ -511,9 +1447,13 @@ fn run_recovery_loop(
     remaining: &mut Vec<DiscoveredVault>,
 ) -> Result<()> {
     while !remaining.is_empty() {
-        let Some(selected) = select_vault_from_list(remaining, session.stderr_style)? else {
+        let Some(picked_idx) = select_vault_index_from_list(remaining, session.stderr_style)?
+        else {
             eprintln!("{}", session.stderr_style.dim("Exiting wizard."));
             return Ok(());
+        };
+        let Some(selected) = remaining.get(picked_idx).cloned() else {
+            continue;
         };
 
         let spent_vault = recover_single_vault(session, &selected)?;
@@ -521,11 +1461,9 @@ fn run_recovery_loop(
             return Err(RecoverError::Cancelled);
         }
         if spent_vault {
-            remaining.retain(|v| {
-                !(v.kind == selected.kind
-                    && v.index == selected.index
-                    && v.script_hash == selected.script_hash)
-            });
+            if picked_idx < remaining.len() {
+                remaining.remove(picked_idx);
+            }
 
             if !remaining.is_empty() {
                 eprintln!();
@@ -542,10 +1480,10 @@ fn run_recovery_loop(
     Ok(())
 }
 
-fn select_vault_from_list(
+fn select_vault_index_from_list(
     remaining: &[DiscoveredVault],
     style: Style,
-) -> Result<Option<DiscoveredVault>> {
+) -> Result<Option<usize>> {
     eprintln!("\n{}", style.white_bold("Spendable PQSB vaults:"));
     for (idx, vault) in remaining.iter().enumerate() {
         let num = idx.saturating_add(1);
@@ -581,13 +1519,11 @@ fn select_vault_from_list(
             return Ok(None);
         }
         if trimmed.is_empty() && remaining.len() == 1 {
-            return Ok(remaining.first().cloned());
+            return Ok(Some(0));
         }
         if let Ok(choice) = trimmed.parse::<usize>() {
-            if choice >= 1 {
-                if let Some(vault) = remaining.get(choice.saturating_sub(1)) {
-                    return Ok(Some(vault.clone()));
-                }
+            if choice >= 1 && choice <= remaining.len() {
+                return Ok(Some(choice.saturating_sub(1)));
             }
         }
         eprintln!(
@@ -683,13 +1619,11 @@ fn confirm_unknown_history(vault: &DiscoveredVault, style: Style) -> Result<Opti
     Ok(Some(true))
 }
 
-fn collect_wizard_spend_request(
+fn maybe_confirm_legacy_dry_run(
     session: &WizardSession<'_>,
     vault: &DiscoveredVault,
-    allow_unknown_history: bool,
-) -> Result<Option<(SpendRequest, Option<SlipstreamRelay>)>> {
+) -> Result<Option<bool>> {
     let style = session.stderr_style;
-
     let legacy_missing_relay = vault.kind.family() == Family::Legacy
         && !matches!(session.network, Network::Mainnet | Network::Testnet4)
         && session.args.slipstream_url.is_none();
@@ -715,6 +1649,19 @@ fn collect_wizard_spend_request(
             return Ok(None);
         }
     }
+    Ok(Some(legacy_missing_relay))
+}
+
+fn collect_wizard_spend_request(
+    session: &WizardSession<'_>,
+    vault: &DiscoveredVault,
+    allow_unknown_history: bool,
+) -> Result<Option<(SpendRequest, Option<SlipstreamRelay>)>> {
+    let style = session.stderr_style;
+
+    let Some(legacy_missing_relay) = maybe_confirm_legacy_dry_run(session, vault)? else {
+        return Ok(None);
+    };
 
     let PromptStep::Value((destination, dest_spk)) = prompt_validated_address(
         "Destination Bitcoin address (or 'q' to go back): ",
@@ -1441,6 +2388,356 @@ mod tests {
             );
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn verify_offline_bundle_entries_validates_seed_burn_and_history() -> Result<()> {
+        use bitcoin::absolute::LockTime;
+        use bitcoin::transaction::Version;
+        use bitcoin::{Amount, OutPoint, Sequence, TxIn, TxOut, Txid, Witness};
+
+        use crate::ledger::SpentVaultRecord;
+        use crate::watch::OFFLINE_UTXO_BUNDLE_VERSION;
+
+        let slip21 = [0x55u8; 32];
+        let other_slip21 = [0x99u8; 32];
+        let network = Network::Regtest;
+
+        let make_tx_hex = |spk: &[u8], sats: u64, lock_time: u32| -> String {
+            let tx = Transaction {
+                version: Version::TWO,
+                lock_time: LockTime::from_consensus(lock_time),
+                input: vec![TxIn {
+                    previous_output: OutPoint {
+                        txid: Txid::all_zeros(),
+                        vout: 0,
+                    },
+                    script_sig: ScriptBuf::new(),
+                    sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                    witness: Witness::new(),
+                }],
+                output: vec![TxOut {
+                    value: Amount::from_sat(sats),
+                    script_pubkey: ScriptBuf::from_bytes(spk.to_vec()),
+                }],
+            };
+            hex::encode(bitcoin::consensus::serialize(&tx))
+        };
+
+        let lock_ok = VaultLock::derive(&slip21, network, LockKind::Tags80, 0)?;
+        let (_, spk_ok, _, _, _) = lock_public_fields(&lock_ok, network)?;
+
+        let lock_burned = VaultLock::derive(&slip21, network, LockKind::Pins80, 1)?;
+        let (_, spk_burned, hash_burned, _, _) = lock_public_fields(&lock_burned, network)?;
+
+        let lock_other = VaultLock::derive(&other_slip21, network, LockKind::Tags80, 2)?;
+        let (_, spk_other, _, _, _) = lock_public_fields(&lock_other, network)?;
+
+        let mut ledger = LocalLedger::ephemeral();
+        ledger.record_spent(SpentVaultRecord {
+            network: "regtest".to_owned(),
+            kind: "pins-80".to_owned(),
+            index: 1,
+            script_hash: hash_burned,
+            funding_txid: "aa".repeat(32),
+            funding_vout: 0,
+            spend_txid: "bb".repeat(32),
+            spend_mode: "fresh".to_owned(),
+            raw_tx_hex: "02000000000000000000".to_owned(),
+            broadcast: true,
+            recorded_at_unix: 1_700_000_000,
+        })?;
+
+        let bundle = OfflineUtxoBundle {
+            version: OFFLINE_UTXO_BUNDLE_VERSION,
+            network: "regtest".to_owned(),
+            suggested_fee_rates: Some(FeeSnapshot {
+                fast_1b: 20,
+                medium_3b: 10,
+                economy_6b: 4,
+            }),
+            exported_at_unix: Some(1_750_000_000),
+            utxos: vec![
+                OfflineUtxoFile {
+                    network: "regtest".to_owned(),
+                    kind: "tags-80".to_owned(),
+                    index: 0,
+                    funding_tx_hex: make_tx_hex(&spk_ok, 150_000, 1),
+                    funding_vout: 0,
+                    spent_txo_count: 0,
+                    history_known: false,
+                    suggested_fee_rates: None,
+                    exported_at_unix: None,
+                },
+                OfflineUtxoFile {
+                    network: "regtest".to_owned(),
+                    kind: "pins-80".to_owned(),
+                    index: 1,
+                    funding_tx_hex: make_tx_hex(&spk_burned, 90_000, 2),
+                    funding_vout: 0,
+                    spent_txo_count: 0,
+                    history_known: true,
+                    suggested_fee_rates: None,
+                    exported_at_unix: None,
+                },
+                OfflineUtxoFile {
+                    network: "regtest".to_owned(),
+                    kind: "tags-80".to_owned(),
+                    index: 2,
+                    funding_tx_hex: make_tx_hex(&spk_other, 50_000, 3),
+                    funding_vout: 0,
+                    spent_txo_count: 0,
+                    history_known: true,
+                    suggested_fee_rates: None,
+                    exported_at_unix: None,
+                },
+            ],
+        };
+
+        let (verified, mismatched) =
+            verify_offline_bundle_entries(&bundle, network, &slip21, &ledger)?;
+        assert_eq!(mismatched.len(), 1);
+        assert_eq!(verified.len(), 2);
+
+        let first = verified
+            .first()
+            .ok_or_else(|| RecoverError::InvalidInput("missing first".to_owned()))?;
+        assert_eq!(first.vault.kind, LockKind::Tags80);
+        assert_eq!(first.vault.status, VaultStatus::Funded);
+        assert_eq!(first.vault.balance_sats, 150_000);
+        assert!(!first.vault.history_known);
+        assert!(!first.vault.warnings.is_empty());
+
+        let second = verified
+            .get(1)
+            .ok_or_else(|| RecoverError::InvalidInput("missing second".to_owned()))?;
+        assert_eq!(second.vault.kind, LockKind::Pins80);
+        assert_eq!(second.vault.status, VaultStatus::BurnedWithDust);
+        assert!(second.vault.locally_burned);
+
+        Ok(())
+    }
+
+    #[test]
+    fn offline_fee_snapshot_and_ceiling_validation() -> Result<()> {
+        // Snapshot validator rejects 0 or > 10_000 on any tier.
+        assert!(validate_fee_snapshot(FeeSnapshot {
+            fast_1b: 25,
+            medium_3b: 12,
+            economy_6b: 1,
+        })
+        .is_some());
+        assert!(validate_fee_snapshot(FeeSnapshot {
+            fast_1b: 10_000,
+            medium_3b: 10_000,
+            economy_6b: 10_000,
+        })
+        .is_some());
+        assert!(validate_fee_snapshot(FeeSnapshot {
+            fast_1b: 0,
+            medium_3b: 10,
+            economy_6b: 5,
+        })
+        .is_none());
+        assert!(validate_fee_snapshot(FeeSnapshot {
+            fast_1b: 20,
+            medium_3b: 0,
+            economy_6b: 5,
+        })
+        .is_none());
+        assert!(validate_fee_snapshot(FeeSnapshot {
+            fast_1b: 20,
+            medium_3b: 10,
+            economy_6b: 10_001,
+        })
+        .is_none());
+
+        // Snapshotted fees within ceiling pass.
+        check_offline_fee_ceiling(10, 10_000, 100_000, true)?;
+        check_offline_fee_ceiling(100, 5_000_000, 100_000_000, true)?;
+
+        // Snapshotted rate > 10,000 sat/vB rejected.
+        assert!(matches!(
+            check_offline_fee_ceiling(10_001, 10_001, 10_000_000, true),
+            Err(RecoverError::SafetyCheck(_))
+        ));
+        // Snapshotted absolute fee > 5,000,000 sats (0.05 BTC) rejected.
+        assert!(matches!(
+            check_offline_fee_ceiling(5_000, 5_000_001, 500_000_000, true),
+            Err(RecoverError::SafetyCheck(_))
+        ));
+        // Snapshotted fee > 10% of vault balance rejected.
+        assert!(matches!(
+            check_offline_fee_ceiling(20, 10_001, 100_000, true),
+            Err(RecoverError::SafetyCheck(_))
+        ));
+
+        // Explicit [4] Custom sat/vB (is_from_snapshot = false) overrides all three ceilings.
+        check_offline_fee_ceiling(10_001, 10_001, 10_000_000, false)?;
+        check_offline_fee_ceiling(5_000, 5_000_001, 500_000_000, false)?;
+        check_offline_fee_ceiling(20, 50_000, 100_000, false)?;
+        Ok(())
+    }
+
+    #[test]
+    fn persist_offline_wizard_spends_promotes_hex_cleanly_without_clobber() -> Result<()> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use bitcoin::absolute::LockTime;
+        use bitcoin::transaction::Version;
+        use bitcoin::{Amount, OutPoint, Sequence, TxIn, TxOut, Txid, Witness};
+
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .map_or_default(|d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "pqsb-recover-wiz-promote-{}-{seq}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir)?;
+
+        let make_entry = |idx: u32| -> Result<SignedSpendEntry> {
+            let mut prev_bytes = [0u8; 32];
+            prev_bytes[..4].copy_from_slice(&idx.to_le_bytes());
+            prev_bytes[4] = 0x33;
+            let mut witness = Witness::new();
+            witness.push([0x77u8; 32]);
+            let tx = Transaction {
+                version: Version::TWO,
+                lock_time: LockTime::from_consensus(idx),
+                input: vec![TxIn {
+                    previous_output: OutPoint {
+                        txid: Txid::from_byte_array(prev_bytes),
+                        vout: 0,
+                    },
+                    script_sig: ScriptBuf::new(),
+                    sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                    witness,
+                }],
+                output: vec![TxOut {
+                    value: Amount::from_sat(90_000),
+                    script_pubkey: ScriptBuf::new(),
+                }],
+            };
+            let raw_hex = hex::encode(bitcoin::consensus::serialize(&tx));
+            Ok(SignedSpendEntry {
+                network: "regtest".to_owned(),
+                kind: "tags-80".to_owned(),
+                index: idx,
+                script_hash: format!("{idx:064x}"),
+                funding_txid: tx.input[0].previous_output.txid.to_string(),
+                funding_vout: 0,
+                txid: tx.compute_txid().to_string(),
+                vsize: u64::try_from(tx.vsize()).unwrap_or_default(),
+                fee_sats: 1_000,
+                spend_mode: "fresh".to_owned(),
+                raw_tx_sha256: SignedSpendFile::raw_tx_sha256_hex(&raw_hex)?,
+                raw_tx_hex: raw_hex,
+            })
+        };
+
+        let style = Style::for_stderr(ui::ColorChoice::Never);
+        let e1 = make_entry(1)?;
+        let e2 = make_entry(2)?;
+        let e3 = make_entry(3)?;
+
+        // Case A: clean promotion spend.hex -> spend.json removes stale spend.hex.
+        let hex_a = dir.join("clean.hex");
+        let json_a = dir.join("clean.json");
+        let mut tracker_a = OfflineOutputTracker {
+            path: Some(hex_a.clone()),
+            prompted: true,
+            last_saved: None,
+        };
+        persist_offline_wizard_spends(
+            Network::Regtest,
+            std::slice::from_ref(&e1),
+            &e1.raw_tx_hex,
+            &mut tracker_a,
+            style,
+        )?;
+        assert!(hex_a.exists());
+        assert!(!json_a.exists());
+
+        persist_offline_wizard_spends(
+            Network::Regtest,
+            &[e1.clone(), e2.clone()],
+            &e2.raw_tx_hex,
+            &mut tracker_a,
+            style,
+        )?;
+        assert!(!hex_a.exists(), "superseded 1-spend .hex must be removed");
+        assert!(json_a.exists());
+        let verified_a = SignedSpendFile::read_and_verify(&json_a)?;
+        assert_eq!(verified_a.spends.len(), 2);
+
+        // Case B: pre-existing spend.json must NOT be clobbered during promotion!
+        let hex_b = dir.join("existing.hex");
+        let preexisting_json = dir.join("existing.json");
+        let sentinel = "{\"sentinel\":\"do-not-overwrite\"}\n";
+        fs::write(&preexisting_json, sentinel)?;
+
+        let mut tracker_b = OfflineOutputTracker {
+            path: Some(hex_b.clone()),
+            prompted: true,
+            last_saved: None,
+        };
+        persist_offline_wizard_spends(
+            Network::Regtest,
+            std::slice::from_ref(&e1),
+            &e1.raw_tx_hex,
+            &mut tracker_b,
+            style,
+        )?;
+        assert!(hex_b.exists());
+
+        persist_offline_wizard_spends(
+            Network::Regtest,
+            &[e1.clone(), e2.clone()],
+            &e2.raw_tx_hex,
+            &mut tracker_b,
+            style,
+        )?;
+        assert!(!hex_b.exists(), "superseded .hex must be removed");
+        assert_eq!(
+            fs::read_to_string(&preexisting_json)?,
+            sentinel,
+            "pre-existing .json must not be clobbered"
+        );
+        let promoted_path = tracker_b
+            .path
+            .clone()
+            .ok_or_else(|| RecoverError::InvalidInput("missing promoted path".to_owned()))?;
+        assert_ne!(promoted_path, preexisting_json);
+        assert_eq!(
+            SignedSpendFile::read_and_verify(&promoted_path)?
+                .spends
+                .len(),
+            2
+        );
+
+        // 3rd spend updates the session's promoted bundle cleanly.
+        persist_offline_wizard_spends(
+            Network::Regtest,
+            &[e1, e2, e3.clone()],
+            &e3.raw_tx_hex,
+            &mut tracker_b,
+            style,
+        )?;
+        assert_eq!(
+            SignedSpendFile::read_and_verify(&promoted_path)?
+                .spends
+                .len(),
+            3
+        );
+        assert_eq!(fs::read_to_string(&preexisting_json)?, sentinel);
+
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 }

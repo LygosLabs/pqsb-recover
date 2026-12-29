@@ -335,6 +335,7 @@ struct EsploraState {
     fee_estimates: Value,
     fail_scripthash_500: HashSet<String>,
     fail_broadcast_500: bool,
+    fail_broadcast_txids: HashSet<String>,
     broadcasted_txs: Vec<Transaction>,
 }
 
@@ -357,6 +358,7 @@ impl MockEsploraServer {
             }),
             fail_scripthash_500: HashSet::new(),
             fail_broadcast_500: false,
+            fail_broadcast_txids: HashSet::new(),
             broadcasted_txs: Vec::new(),
         }));
 
@@ -373,7 +375,6 @@ impl MockEsploraServer {
         genesis_hash.clone_into(&mut self.state.lock().unwrap().genesis_hash);
     }
 
-    #[cfg(feature = "test-lengths")]
     pub fn set_fee_estimates(&self, estimates: Value) {
         self.state.lock().unwrap().fee_estimates = estimates;
     }
@@ -397,6 +398,15 @@ impl MockEsploraServer {
     #[cfg(feature = "test-lengths")]
     pub fn set_fail_broadcast_500(&self, fail: bool) {
         self.state.lock().unwrap().fail_broadcast_500 = fail;
+    }
+
+    #[cfg(feature = "test-lengths")]
+    pub fn fail_broadcast_for_txid(&self, txid: &Txid) {
+        self.state
+            .lock()
+            .unwrap()
+            .fail_broadcast_txids
+            .insert(txid.to_string());
     }
 
     /// Seeds one or more funding UTXOs for `(script_pubkey, script_hash)` along with optional
@@ -538,6 +548,9 @@ fn handle_esplora(req: &HttpRequest, state: &Arc<Mutex<EsploraState>>) -> HttpRe
             return HttpResponse::text(400, "invalid bitcoin transaction");
         };
         let txid = tx.compute_txid();
+        if st.fail_broadcast_txids.contains(&txid.to_string()) {
+            return HttpResponse::text(500, format!("simulated broadcast relay error for {txid}"));
+        }
         st.broadcasted_txs.push(tx);
         return HttpResponse::text(200, txid.to_string());
     }

@@ -24,7 +24,9 @@ use pqsb_recover::ledger::{LocalLedger, SpentVaultRecord};
 use pqsb_recover::scan::{scan_vaults, ScanOptions, VaultStatus};
 use pqsb_recover::seed::{SeedMaterial, SeedSource};
 use pqsb_recover::spend::{derive_vault_info, DerivedVaultInfo};
-use pqsb_recover::watch::{OfflineUtxoFile, WatchBundle};
+use pqsb_recover::watch::{
+    sha256_hex, FeeSnapshot, OfflineUtxoBundle, OfflineUtxoFile, WatchBundle,
+};
 use serde_json::Value;
 use zeroize::Zeroizing;
 
@@ -3562,5 +3564,1037 @@ fn cli_ergonomics_non_tty_no_color_and_next_steps_hints() {
     assert!(
         sw_stdout.contains(&expected_airgap_hint),
         "expected air-gap --save-offline-utxo hint:\n  {expected_airgap_hint}\nin scan-watch stdout:\n{sw_stdout}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 8. v0.4.0 Air-Gapped Recovery: One-Pass Batch Export, BBQr QR & Broadcast File
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cli_airgap_one_pass_scan_watch_export_utxos_and_derive_qr() {
+    let tmp = TempDir::new("cli-airgap-v040");
+    let watch_path = tmp.child("watch.json");
+    let empty_watch_path = tmp.child("watch-empty.json");
+    let utxos_path = tmp.child("utxos.json");
+    let utxos_human_path = tmp.child("utxos-human.json");
+    let single_utxo_path = tmp.child("single-utxo.json");
+    let watch_str = watch_path.to_str().expect("watch path utf8");
+    let empty_watch_str = empty_watch_path.to_str().expect("empty watch utf8");
+    let utxos_str = utxos_path.to_str().expect("utxos path utf8");
+    let utxos_human_str = utxos_human_path.to_str().expect("utxos human utf8");
+    let single_utxo_str = single_utxo_path.to_str().expect("single utxo utf8");
+    let stdin_seed = format!("{ABANDON_MNEMONIC}\n");
+
+    // 1. Offline Pass 1: `export-watch --out watch.json` writes atomically and reports SHA-256.
+    let export_out = run_cli(
+        &[
+            "--seed-stdin",
+            "--no-passphrase",
+            "--network",
+            "regtest",
+            "--json",
+            "--no-state",
+            "export-watch",
+            "--count",
+            "2",
+            "--out",
+            watch_str,
+        ],
+        Some(&stdin_seed),
+        &[],
+    );
+    assert!(
+        export_out.status.success(),
+        "export-watch failed: stderr={}",
+        String::from_utf8_lossy(&export_out.stderr)
+    );
+    let export_json: Value =
+        serde_json::from_slice(&export_out.stdout).expect("parse export-watch JSON");
+    let actual_watch_sha = sha256_hex(&fs::read(&watch_path).expect("read watch.json bytes"));
+    assert_eq!(export_json["sha256"], actual_watch_sha);
+    assert_eq!(export_json["entries"], 8);
+
+    // Also export an empty-chain watch bundle (higher indices with zero UTXOs).
+    let export_empty_out = run_cli(
+        &[
+            "--seed-stdin",
+            "--no-passphrase",
+            "--network",
+            "regtest",
+            "--no-state",
+            "export-watch",
+            "--kinds",
+            "tags-80",
+            "--start-index",
+            "50",
+            "--count",
+            "2",
+            "--out",
+            empty_watch_str,
+        ],
+        Some(&stdin_seed),
+        &[("NO_COLOR", "1")],
+    );
+    assert!(export_empty_out.status.success());
+    let export_human_stdout = String::from_utf8_lossy(&export_empty_out.stdout);
+    let actual_empty_sha = sha256_hex(&fs::read(&empty_watch_path).expect("read empty watch"));
+    assert!(
+        export_human_stdout.contains(&actual_empty_sha),
+        "human export-watch must print SHA-256 digest, got:\n{export_human_stdout}"
+    );
+
+    // Seed MockEsploraServer with 2 spendable single-UTXO vaults, 1 multi-UTXO, and 1 burned.
+    let bundle = WatchBundle::read_from(&watch_path).expect("read WatchBundle");
+    let find_entry = |kind: &str, index: u32| {
+        bundle
+            .entries
+            .iter()
+            .find(|e| e.kind == kind && e.index == index)
+            .expect("entry in watch bundle")
+    };
+    let tags0 = find_entry("tags-80", 0);
+    let legacy1 = find_entry("legacy-124", 1);
+    let pins0 = find_entry("pins-80", 0);
+    let mpins0 = find_entry("mpins-80-dev", 0);
+
+    let esplora = MockEsploraServer::start(GENESIS_REGTEST);
+    esplora.set_fee_estimates(serde_json::json!({"1": 24.0, "3": 12.0, "6": 5.0}));
+
+    let tags0_spk = hex::decode(&tags0.script_pubkey_hex).expect("tags0 spk");
+    let legacy1_spk = hex::decode(&legacy1.script_pubkey_hex).expect("legacy1 spk");
+    let pins0_spk = hex::decode(&pins0.script_pubkey_hex).expect("pins0 spk");
+    let mpins0_spk = hex::decode(&mpins0.script_pubkey_hex).expect("mpins0 spk");
+
+    let (tags0_ftx, tags0_vout) =
+        esplora.seed_vault(&tags0_spk, &tags0.script_hash, &[(250_000, 1)], 0)[0].clone();
+    let (legacy1_ftx, legacy1_vout) =
+        esplora.seed_vault(&legacy1_spk, &legacy1.script_hash, &[(500_000, 0)], 0)[0].clone();
+    esplora.seed_vault(
+        &pins0_spk,
+        &pins0.script_hash,
+        &[(40_000, 0), (60_000, 1)],
+        0,
+    );
+    esplora.seed_vault(&mpins0_spk, &mpins0.script_hash, &[(1_000, 0)], 1);
+    let esplora_url = esplora.url();
+
+    // 2. Plain `scan-watch --json` (WITHOUT `--export-utxos`) keeps exact `ScanReport` schema.
+    let plain_sw = run_cli(
+        &[
+            "--network",
+            "regtest",
+            "--esplora",
+            &esplora_url,
+            "--no-state",
+            "--json",
+            "scan-watch",
+            "--watch-file",
+            watch_str,
+        ],
+        None,
+        &[],
+    );
+    assert!(plain_sw.status.success());
+    let plain_json: Value = serde_json::from_slice(&plain_sw.stdout).expect("plain scan-watch");
+    assert_eq!(plain_json["backend"], "esplora");
+    assert_eq!(plain_json["vaults_checked"], 8);
+    assert_eq!(plain_json["vaults"].as_array().expect("vaults").len(), 4);
+    assert!(plain_json.get("exported_count").is_none());
+
+    // 3. Online Pass 2 (seedless): `scan-watch --export-utxos utxos.json --json`
+    let export_utxos_out = run_cli(
+        &[
+            "--network",
+            "regtest",
+            "--esplora",
+            &esplora_url,
+            "--no-state",
+            "--json",
+            "scan-watch",
+            "--watch-file",
+            watch_str,
+            "--export-utxos",
+            utxos_str,
+        ],
+        None,
+        &[],
+    );
+    assert!(
+        export_utxos_out.status.success(),
+        "scan-watch --export-utxos failed: stderr={}",
+        String::from_utf8_lossy(&export_utxos_out.stderr)
+    );
+    let export_utxos_json: Value =
+        serde_json::from_slice(&export_utxos_out.stdout).expect("parse export-utxos JSON");
+    let actual_utxos_sha = sha256_hex(&fs::read(&utxos_path).expect("read utxos.json"));
+    assert_eq!(export_utxos_json["path"], utxos_str);
+    assert_eq!(export_utxos_json["sha256"], actual_utxos_sha);
+    assert_eq!(export_utxos_json["exported_count"], 2);
+    assert_eq!(export_utxos_json["skipped_count"], 2);
+    assert_eq!(export_utxos_json["suggested_fee_rates"]["fast_1b"], 24);
+    assert_eq!(export_utxos_json["suggested_fee_rates"]["medium_3b"], 12);
+    assert_eq!(export_utxos_json["suggested_fee_rates"]["economy_6b"], 5);
+    assert_eq!(
+        export_utxos_json["report"]["vaults"]
+            .as_array()
+            .expect("report.vaults")
+            .len(),
+        4
+    );
+
+    // Verify parsed OfflineUtxoBundle contents byte-for-byte.
+    let parsed_bundle = OfflineUtxoBundle::read_any(&utxos_path).expect("read OfflineUtxoBundle");
+    assert_eq!(parsed_bundle.version, 1);
+    assert_eq!(parsed_bundle.network, "regtest");
+    assert!(parsed_bundle.exported_at_unix.is_some());
+    assert_eq!(
+        parsed_bundle.suggested_fee_rates,
+        Some(FeeSnapshot {
+            fast_1b: 24,
+            medium_3b: 12,
+            economy_6b: 5,
+        })
+    );
+    assert_eq!(parsed_bundle.utxos.len(), 2);
+
+    let u_tags = parsed_bundle
+        .utxos
+        .iter()
+        .find(|u| u.kind == "tags-80" && u.index == 0)
+        .expect("tags-80 #0 exported");
+    assert_eq!(u_tags.funding_vout, tags0_vout);
+    assert_eq!(u_tags.spent_txo_count, 0);
+    assert!(u_tags.history_known);
+    let u_tags_tx: Transaction =
+        deserialize(&hex::decode(&u_tags.funding_tx_hex).expect("hex")).expect("decode tx");
+    assert_eq!(u_tags_tx.compute_txid(), tags0_ftx.compute_txid());
+
+    let u_legacy = parsed_bundle
+        .utxos
+        .iter()
+        .find(|u| u.kind == "legacy-124" && u.index == 1)
+        .expect("legacy-124 #1 exported");
+    assert_eq!(u_legacy.funding_vout, legacy1_vout);
+    assert_eq!(u_legacy.spent_txo_count, 0);
+    assert!(u_legacy.history_known);
+    let u_legacy_tx: Transaction =
+        deserialize(&hex::decode(&u_legacy.funding_tx_hex).expect("hex")).expect("decode tx");
+    assert_eq!(u_legacy_tx.compute_txid(), legacy1_ftx.compute_txid());
+
+    // 4. Human `scan-watch --export-utxos` displays summary, SHA-256, fees, and offline recover hint.
+    let human_export_out = run_cli(
+        &[
+            "--network",
+            "regtest",
+            "--esplora",
+            &esplora_url,
+            "--no-state",
+            "scan-watch",
+            "--watch-file",
+            watch_str,
+            "--export-utxos",
+            utxos_human_str,
+        ],
+        None,
+        &[("NO_COLOR", "1")],
+    );
+    assert!(human_export_out.status.success());
+    let human_export_stdout = String::from_utf8_lossy(&human_export_out.stdout);
+    let human_sha = sha256_hex(&fs::read(&utxos_human_path).expect("read human utxos"));
+    assert!(human_export_stdout.contains("Exported Offline UTXO Bundle"));
+    assert!(
+        human_export_stdout.contains("2 spendable single-UTXO vault(s) (2 non-exportable skipped)")
+    );
+    assert!(human_export_stdout.contains("1b=24 / 3b=12 / 6b=5 sat/vB"));
+    assert!(human_export_stdout.contains(&human_sha));
+    assert!(
+        human_export_stdout.contains(&format!(
+            "pqsb-recover recover --offline-utxo {utxos_human_str} --out signed.json"
+        )),
+        "expected copy-paste offline wizard command in stdout:\n{human_export_stdout}"
+    );
+
+    // 5. `scan-watch --export-utxos` with zero spendable single-UTXO vaults fails cleanly.
+    let empty_export = run_cli(
+        &[
+            "--network",
+            "regtest",
+            "--esplora",
+            &esplora_url,
+            "--no-state",
+            "scan-watch",
+            "--watch-file",
+            empty_watch_str,
+            "--export-utxos",
+            tmp.child("should-not-exist.json").to_str().expect("utf8"),
+        ],
+        None,
+        &[],
+    );
+    assert!(!empty_export.status.success());
+    let empty_stderr = String::from_utf8_lossy(&empty_export.stderr);
+    assert!(
+        empty_stderr.contains("no spendable single-UTXO vaults found to export"),
+        "expected clear empty-export error, got: {empty_stderr}"
+    );
+
+    // 6. Single-vault `spend --save-offline-utxo` snapshots live FeeSnapshot + SHA-256.
+    let single_save_out = run_cli(
+        &[
+            "--network",
+            "regtest",
+            "--esplora",
+            &esplora_url,
+            "--no-state",
+            "--json",
+            "spend",
+            "--watch-file",
+            watch_str,
+            "--kind",
+            "tags-80",
+            "--index",
+            "0",
+            "--save-offline-utxo",
+            single_utxo_str,
+        ],
+        None,
+        &[],
+    );
+    assert!(single_save_out.status.success());
+    let single_save_json: Value =
+        serde_json::from_slice(&single_save_out.stdout).expect("parse single save JSON");
+    assert_eq!(
+        single_save_json["sha256"],
+        sha256_hex(&fs::read(&single_utxo_path).expect("read single utxo"))
+    );
+    assert_eq!(single_save_json["suggested_fee_rates"]["medium_3b"], 12);
+    let single_loaded = OfflineUtxoFile::read_from(&single_utxo_path).expect("read single");
+    assert!(single_loaded.exported_at_unix.is_some());
+    assert_eq!(
+        single_loaded.suggested_fee_rates,
+        Some(FeeSnapshot {
+            fast_1b: 24,
+            medium_3b: 12,
+            economy_6b: 5,
+        })
+    );
+
+    // 7. `spend --offline-utxo` against a batch OfflineUtxoBundle rejects missing slot & wrong network.
+    let (dest_addr, _) = common::regtest_p2wpkh(0x5a);
+    let missing_slot = run_cli(
+        &[
+            "--seed-stdin",
+            "--no-passphrase",
+            "--no-state",
+            "spend",
+            "--offline-utxo",
+            utxos_str,
+            "--kind",
+            "pins-80",
+            "--index",
+            "0",
+            "--to",
+            &dest_addr,
+            "--fee-rate",
+            "5",
+        ],
+        Some(&stdin_seed),
+        &[],
+    );
+    assert!(!missing_slot.status.success());
+    assert!(String::from_utf8_lossy(&missing_slot.stderr)
+        .contains("does not contain an entry for regtest/pins-80/0"));
+
+    let wrong_net = run_cli(
+        &[
+            "--network",
+            "mainnet",
+            "--seed-stdin",
+            "--no-passphrase",
+            "--no-state",
+            "spend",
+            "--offline-utxo",
+            utxos_str,
+            "--kind",
+            "tags-80",
+            "--index",
+            "0",
+            "--to",
+            &dest_addr,
+            "--fee-rate",
+            "5",
+        ],
+        Some(&stdin_seed),
+        &[],
+    );
+    assert!(!wrong_net.status.success());
+    assert!(String::from_utf8_lossy(&wrong_net.stderr).contains("regtest"));
+
+    // 8. `derive --qr` renders Unicode QR for SegWit (`tags-80`) and clean note for `legacy-124`.
+    let derive_tags_qr = run_cli(
+        &[
+            "--seed-stdin",
+            "--no-passphrase",
+            "--network",
+            "mainnet",
+            "--no-state",
+            "--color",
+            "never",
+            "derive",
+            "--kind",
+            "tags-80",
+            "--index",
+            "0",
+            "--qr",
+        ],
+        Some(&stdin_seed),
+        &[],
+    );
+    assert!(
+        derive_tags_qr.status.success(),
+        "derive --qr tags-80 failed: stderr={}",
+        String::from_utf8_lossy(&derive_tags_qr.stderr)
+    );
+    let derive_tags_stdout = String::from_utf8_lossy(&derive_tags_qr.stdout);
+    assert!(
+        derive_tags_stdout.contains('\u{2588}')
+            && (derive_tags_stdout.contains('\u{2580}') || derive_tags_stdout.contains('\u{2584}')),
+        "expected Unicode half-block QR in derive --qr output, got:\n{derive_tags_stdout}"
+    );
+
+    let derive_legacy_qr = run_cli(
+        &[
+            "--seed-stdin",
+            "--no-passphrase",
+            "--network",
+            "mainnet",
+            "--no-state",
+            "--color",
+            "never",
+            "derive",
+            "--kind",
+            "legacy-124",
+            "--index",
+            "0",
+            "--qr",
+        ],
+        Some(&stdin_seed),
+        &[],
+    );
+    assert!(
+        derive_legacy_qr.status.success(),
+        "derive --qr legacy-124 failed: stderr={}",
+        String::from_utf8_lossy(&derive_legacy_qr.stderr)
+    );
+    let derive_legacy_stdout = String::from_utf8_lossy(&derive_legacy_qr.stdout);
+    assert!(
+        derive_legacy_stdout.contains("no standard Bitcoin address"),
+        "expected clean no-address note for legacy-124 --qr, got:\n{derive_legacy_stdout}"
+    );
+
+    // 9. P2-5: `--qr` combined with `--json` is rejected cleanly on `derive` and `spend`.
+    let derive_qr_json = run_cli(
+        &[
+            "--seed-stdin",
+            "--no-passphrase",
+            "--network",
+            "regtest",
+            "--no-state",
+            "--json",
+            "derive",
+            "--kind",
+            "tags-80",
+            "--index",
+            "0",
+            "--qr",
+        ],
+        Some(&stdin_seed),
+        &[],
+    );
+    assert!(!derive_qr_json.status.success());
+    assert!(String::from_utf8_lossy(&derive_qr_json.stderr)
+        .contains("--qr cannot be combined with --json"));
+
+    let spend_qr_json = run_cli(
+        &[
+            "--seed-stdin",
+            "--no-passphrase",
+            "--network",
+            "regtest",
+            "--no-state",
+            "--json",
+            "spend",
+            "--offline-utxo",
+            utxos_str,
+            "--kind",
+            "tags-80",
+            "--index",
+            "0",
+            "--to",
+            &dest_addr,
+            "--fee-rate",
+            "5",
+            "--qr",
+        ],
+        Some(&stdin_seed),
+        &[],
+    );
+    assert!(!spend_qr_json.status.success());
+    assert!(String::from_utf8_lossy(&spend_qr_json.stderr)
+        .contains("--qr cannot be combined with --json"));
+
+    // 10. P2-2: `--offline-utxo` rejects online flags on both `spend` and `recover`.
+    let spend_offline_with_esplora = run_cli(
+        &[
+            "--esplora",
+            &esplora_url,
+            "--no-state",
+            "spend",
+            "--offline-utxo",
+            utxos_str,
+            "--kind",
+            "tags-80",
+            "--index",
+            "0",
+            "--to",
+            &dest_addr,
+            "--fee-rate",
+            "5",
+        ],
+        None,
+        &[],
+    );
+    assert!(!spend_offline_with_esplora.status.success());
+    assert!(String::from_utf8_lossy(&spend_offline_with_esplora.stderr)
+        .contains("cannot be combined with online flag"));
+
+    let recover_offline_with_rpc = run_cli(
+        &[
+            "--rpc-url",
+            "http://127.0.0.1:8332",
+            "--no-state",
+            "recover",
+            "--offline-utxo",
+            utxos_str,
+        ],
+        None,
+        &[],
+    );
+    assert!(!recover_offline_with_rpc.status.success());
+    assert!(String::from_utf8_lossy(&recover_offline_with_rpc.stderr)
+        .contains("cannot be combined with online flag"));
+
+    // 11. P2-3: `scan-watch --export-utxos` with only burned/multi-UTXO vaults renders the
+    //     scan report + warnings to stdout BEFORE failing on stderr.
+    let non_exportable_watch = WatchBundle {
+        version: bundle.version,
+        network: bundle.network.clone(),
+        entries: vec![pins0.clone(), mpins0.clone()],
+    };
+    let non_exportable_watch_path = tmp.child("watch-non-exportable.json");
+    let _ = non_exportable_watch
+        .write_to_atomic(&non_exportable_watch_path)
+        .expect("write non-exportable watch");
+    let non_exportable_out = run_cli(
+        &[
+            "--network",
+            "regtest",
+            "--esplora",
+            &esplora_url,
+            "--no-state",
+            "scan-watch",
+            "--watch-file",
+            non_exportable_watch_path.to_str().expect("utf8"),
+            "--export-utxos",
+            tmp.child("non-exportable-utxos.json")
+                .to_str()
+                .expect("utf8"),
+        ],
+        None,
+        &[("NO_COLOR", "1")],
+    );
+    assert!(!non_exportable_out.status.success());
+    let non_exportable_stdout = String::from_utf8_lossy(&non_exportable_out.stdout);
+    assert!(
+        non_exportable_stdout.contains("MULTI-UTXO")
+            && non_exportable_stdout.contains("BURNED+DUST")
+            && non_exportable_stdout.contains("Warnings:"),
+        "expected scan table + warnings on stdout before zero-export error, got:\n{non_exportable_stdout}"
+    );
+    assert!(String::from_utf8_lossy(&non_exportable_out.stderr)
+        .contains("no spendable single-UTXO vaults found to export"));
+
+    // 12. P1-1: duplicate `(kind, index)` watch entries fail closed in `scan-watch --export-utxos`.
+    let dup_watch = WatchBundle {
+        version: bundle.version,
+        network: bundle.network,
+        entries: vec![tags0.clone(), tags0.clone()],
+    };
+    let dup_watch_path = tmp.child("watch-dup.json");
+    let _ = dup_watch
+        .write_to_atomic(&dup_watch_path)
+        .expect("write dup watch");
+    let dup_export_out = run_cli(
+        &[
+            "--network",
+            "regtest",
+            "--esplora",
+            &esplora_url,
+            "--no-state",
+            "scan-watch",
+            "--watch-file",
+            dup_watch_path.to_str().expect("utf8"),
+            "--export-utxos",
+            tmp.child("dup-utxos.json").to_str().expect("utf8"),
+        ],
+        None,
+        &[],
+    );
+    assert!(!dup_export_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&dup_export_out.stderr).contains("duplicate entry"),
+        "expected duplicate watch entry error, got: {}",
+        String::from_utf8_lossy(&dup_export_out.stderr)
+    );
+}
+
+#[cfg(feature = "test-lengths")]
+#[test]
+fn cli_airgap_signed_spend_file_bbqr_and_seedless_broadcast_file() {
+    use lygos_qsb::spend::SpendMode;
+    use pqsb_recover::qr::{decode_bbqr_tx, encode_bbqr_tx, DEFAULT_BBQR_MAX_CHARS};
+    use pqsb_recover::spend::{derive_test_lock, spend_test_lock};
+    use pqsb_recover::watch::{SignedSpendEntry, SignedSpendFile, SIGNED_SPEND_VERSION};
+
+    let tmp = TempDir::new("cli-signed-spend-file");
+    let signed_tags_path = tmp.child("signed-tags.json");
+    let signed_mixed_path = tmp.child("signed-mixed.json");
+    let tampered_hex_path = tmp.child("tampered-hex.json");
+    let tampered_txid_path = tmp.child("tampered-txid.json");
+
+    let seed = SeedMaterial::from_mnemonic(ABANDON_MNEMONIC, "").expect("seed");
+    let network = Network::Regtest;
+    let (dest_addr, _) = regtest_p2wpkh(0x77);
+    let mut ledger = LocalLedger::ephemeral();
+    let control = Control::new();
+
+    // 1. Grind real bitcoinconsensus-verified `tags-80` and `legacy-124` spends at test lengths.
+    let tags_lock =
+        derive_test_lock(seed.slip21_key(), network, LockKind::Tags80, 70).expect("tags lock");
+    let tags_spk = tags_lock.script_pubkey();
+    let tags_hash = tags_lock.script_hash();
+    let tags_ftx = make_funding_tx(&tags_spk, 180_000, 0);
+
+    let mut req_tags = base_spend_request(
+        LockKind::Tags80,
+        70,
+        dest_addr.clone(),
+        None,
+        None,
+        Some(10_000),
+        SpendMode::Fresh,
+    );
+    req_tags.dry_run = true;
+    req_tags.offline_utxo = Some(OfflineUtxoFile {
+        network: "regtest".to_owned(),
+        kind: "tags-80".to_owned(),
+        index: 70,
+        funding_tx_hex: hex::encode(bitcoin::consensus::serialize(&tags_ftx)),
+        funding_vout: 0,
+        spent_txo_count: 0,
+        history_known: true,
+        suggested_fee_rates: None,
+        exported_at_unix: None,
+    });
+    let tags_res =
+        spend_test_lock(&tags_lock, &req_tags, None, None, &mut ledger, &control).expect("tags");
+    assert!(!tags_res.broadcast);
+    let tags_raw_bytes = hex::decode(&tags_res.raw_tx_hex).expect("decode tags raw hex");
+    let tags_tx: Transaction = deserialize(&tags_raw_bytes).expect("decode tags tx");
+    assert_bitcoin_core_consensus_valid(&tags_spk, 180_000, &tags_tx);
+
+    // BBQr v1 (`B$2T`) round-trip on the real consensus-valid transaction bytes.
+    let bbqr_frames =
+        encode_bbqr_tx(&tags_raw_bytes, DEFAULT_BBQR_MAX_CHARS).expect("encode BBQr frames");
+    assert!(!bbqr_frames.is_empty());
+    assert!(bbqr_frames.iter().all(|f| f.starts_with("B$2T")));
+    let decoded_bbqr = decode_bbqr_tx(&bbqr_frames).expect("decode BBQr frames");
+    assert_eq!(decoded_bbqr, tags_raw_bytes);
+
+    let legacy_lock =
+        derive_test_lock(seed.slip21_key(), network, LockKind::Legacy124, 71).expect("legacy lock");
+    let legacy_spk = legacy_lock.script_pubkey();
+    let legacy_hash = legacy_lock.script_hash();
+    let legacy_ftx = make_funding_tx(&legacy_spk, 220_000, 0);
+
+    let mut req_legacy = base_spend_request(
+        LockKind::Legacy124,
+        71,
+        dest_addr,
+        None,
+        None,
+        Some(12_000),
+        SpendMode::Fresh,
+    );
+    req_legacy.dry_run = true;
+    req_legacy.offline_utxo = Some(OfflineUtxoFile {
+        network: "regtest".to_owned(),
+        kind: "legacy-124".to_owned(),
+        index: 71,
+        funding_tx_hex: hex::encode(bitcoin::consensus::serialize(&legacy_ftx)),
+        funding_vout: 0,
+        spent_txo_count: 0,
+        history_known: true,
+        suggested_fee_rates: None,
+        exported_at_unix: None,
+    });
+    let legacy_res = spend_test_lock(&legacy_lock, &req_legacy, None, None, &mut ledger, &control)
+        .expect("legacy");
+    let legacy_raw_bytes = hex::decode(&legacy_res.raw_tx_hex).expect("decode legacy raw hex");
+    let legacy_tx: Transaction = deserialize(&legacy_raw_bytes).expect("decode legacy tx");
+    assert_bitcoin_core_consensus_valid(&legacy_spk, 220_000, &legacy_tx);
+
+    // 2. Write SHA-256-verified SignedSpendFile atomically.
+    let tags_entry = SignedSpendEntry {
+        network: "regtest".to_owned(),
+        kind: "tags-80".to_owned(),
+        index: 70,
+        script_hash: tags_hash,
+        funding_txid: tags_res.funding_txid.to_string(),
+        funding_vout: tags_res.funding_vout,
+        txid: tags_res.txid.to_string(),
+        vsize: tags_res.vsize,
+        fee_sats: tags_res.fee_sats,
+        spend_mode: tags_res.spend_mode.clone(),
+        raw_tx_hex: tags_res.raw_tx_hex.clone(),
+        raw_tx_sha256: SignedSpendFile::raw_tx_sha256_hex(&tags_res.raw_tx_hex).expect("sha256"),
+    };
+    let legacy_entry = SignedSpendEntry {
+        network: "regtest".to_owned(),
+        kind: "legacy-124".to_owned(),
+        index: 71,
+        script_hash: legacy_hash,
+        funding_txid: legacy_res.funding_txid.to_string(),
+        funding_vout: legacy_res.funding_vout,
+        txid: legacy_res.txid.to_string(),
+        vsize: legacy_res.vsize,
+        fee_sats: legacy_res.fee_sats,
+        spend_mode: legacy_res.spend_mode.clone(),
+        raw_tx_hex: legacy_res.raw_tx_hex.clone(),
+        raw_tx_sha256: SignedSpendFile::raw_tx_sha256_hex(&legacy_res.raw_tx_hex).expect("sha256"),
+    };
+
+    let signed_tags_file = SignedSpendFile {
+        version: SIGNED_SPEND_VERSION,
+        network: "regtest".to_owned(),
+        spends: vec![tags_entry.clone()],
+    };
+    let file_sha = signed_tags_file
+        .write_to_atomic(&signed_tags_path)
+        .expect("write signed-tags.json");
+    assert_eq!(
+        file_sha,
+        sha256_hex(&fs::read(&signed_tags_path).expect("read signed-tags.json"))
+    );
+
+    // 3. Seedless CLI subprocess `broadcast --file signed-tags.json --esplora <mock> --yes`
+    //    (omitting BOTH `--kind` and `--network`!).
+    let esplora = MockEsploraServer::start(GENESIS_REGTEST);
+    let esplora_url = esplora.url();
+    let bcast_out = run_cli(
+        &[
+            "--esplora",
+            &esplora_url,
+            "--no-state",
+            "--json",
+            "broadcast",
+            "--file",
+            signed_tags_path.to_str().expect("utf8"),
+            "--yes",
+        ],
+        None,
+        &[],
+    );
+    assert!(
+        bcast_out.status.success(),
+        "broadcast --file failed: stderr={}",
+        String::from_utf8_lossy(&bcast_out.stderr)
+    );
+    let bcast_json: Value =
+        serde_json::from_slice(&bcast_out.stdout).expect("parse broadcast --file JSON");
+    assert_eq!(bcast_json["network"], "regtest");
+    assert_eq!(bcast_json["broadcast_count"], 1);
+    assert_eq!(bcast_json["results"][0]["txid"], tags_res.txid.to_string());
+    assert_eq!(bcast_json["results"][0]["broadcast"], true);
+    assert_eq!(bcast_json["results"][0]["broadcast_via"], "esplora");
+    assert_eq!(esplora.broadcasted_txs().len(), 1);
+    assert_eq!(esplora.broadcasted_txs()[0].compute_txid(), tags_res.txid);
+
+    // 4. Mixed-family SignedSpendFile (`tags-80` -> Esplora, `legacy-124` -> Slipstream) in one call.
+    let signed_mixed = SignedSpendFile {
+        version: SIGNED_SPEND_VERSION,
+        network: "regtest".to_owned(),
+        spends: vec![tags_entry.clone(), legacy_entry],
+    };
+    let _ = signed_mixed
+        .write_to_atomic(&signed_mixed_path)
+        .expect("write signed-mixed.json");
+
+    let esplora_mixed = MockEsploraServer::start(GENESIS_REGTEST);
+    let api_key = "mixed-file-slipstream-key";
+    let slipstream = MockSlipstreamServer::start(
+        "regtest",
+        api_key,
+        serde_json::json!(2),
+        serde_json::json!(3),
+        serde_json::json!(3),
+    );
+    let mixed_out = run_cli(
+        &[
+            "--esplora",
+            &esplora_mixed.url(),
+            "--no-state",
+            "--json",
+            "broadcast",
+            "--file",
+            signed_mixed_path.to_str().expect("utf8"),
+            "--slipstream-url",
+            &slipstream.url(),
+            "--slipstream-api-key-env",
+            "TEST_MIXED_SLIPSTREAM_KEY",
+            "--yes",
+        ],
+        None,
+        &[("TEST_MIXED_SLIPSTREAM_KEY", api_key)],
+    );
+    assert!(
+        mixed_out.status.success(),
+        "mixed broadcast --file failed: stderr={}",
+        String::from_utf8_lossy(&mixed_out.stderr)
+    );
+    let mixed_json: Value =
+        serde_json::from_slice(&mixed_out.stdout).expect("parse mixed broadcast JSON");
+    assert_eq!(mixed_json["broadcast_count"], 2);
+    assert_eq!(esplora_mixed.broadcasted_txs().len(), 1);
+    assert_eq!(
+        esplora_mixed.broadcasted_txs()[0].compute_txid(),
+        tags_res.txid
+    );
+    assert_eq!(slipstream.submitted_txs().len(), 1);
+    assert_eq!(
+        slipstream.submitted_txs()[0].compute_txid(),
+        legacy_res.txid
+    );
+
+    // 5. Fail-closed checks on tampered SignedSpendFile and network/transport mismatches.
+    let esplora_guard = MockEsploraServer::start(GENESIS_REGTEST);
+    let guard_url = esplora_guard.url();
+
+    // 5a. Corrupted raw_tx_hex (SHA-256 mismatch)
+    let mut tampered_hex = signed_tags_file.clone();
+    tampered_hex.spends[0].raw_tx_hex = legacy_res.raw_tx_hex.clone();
+    let _ = tampered_hex
+        .write_to_atomic(&tampered_hex_path)
+        .expect("write tampered hex");
+    let bad_sha_out = run_cli(
+        &[
+            "--esplora",
+            &guard_url,
+            "--no-state",
+            "broadcast",
+            "--file",
+            tampered_hex_path.to_str().expect("utf8"),
+            "--yes",
+        ],
+        None,
+        &[],
+    );
+    assert!(!bad_sha_out.status.success());
+    assert!(String::from_utf8_lossy(&bad_sha_out.stderr).contains("raw_tx_sha256 mismatch"));
+
+    // 5b. Mismatched txid even when raw_tx_sha256 matches raw_tx_hex
+    let mut tampered_txid = signed_tags_file;
+    tampered_txid.spends[0].txid = "00".repeat(32);
+    let _ = tampered_txid
+        .write_to_atomic(&tampered_txid_path)
+        .expect("write tampered txid");
+    let bad_txid_out = run_cli(
+        &[
+            "--esplora",
+            &guard_url,
+            "--no-state",
+            "broadcast",
+            "--file",
+            tampered_txid_path.to_str().expect("utf8"),
+            "--yes",
+        ],
+        None,
+        &[],
+    );
+    assert!(!bad_txid_out.status.success());
+    assert!(String::from_utf8_lossy(&bad_txid_out.stderr).contains("txid mismatch"));
+
+    // 5c. Explicit --network mainnet mismatch against regtest SignedSpendFile
+    let net_mismatch_out = run_cli(
+        &[
+            "--network",
+            "mainnet",
+            "--esplora",
+            &guard_url,
+            "--no-state",
+            "broadcast",
+            "--file",
+            signed_tags_path.to_str().expect("utf8"),
+            "--yes",
+        ],
+        None,
+        &[],
+    );
+    assert!(!net_mismatch_out.status.success());
+    assert!(String::from_utf8_lossy(&net_mismatch_out.stderr).contains("regtest"));
+
+    // 5d. --slipstream-url rejected on a SegWit-only SignedSpendFile
+    let bad_slipstream_out = run_cli(
+        &[
+            "--esplora",
+            &guard_url,
+            "--no-state",
+            "broadcast",
+            "--file",
+            signed_tags_path.to_str().expect("utf8"),
+            "--slipstream-url",
+            &slipstream.url(),
+            "--yes",
+        ],
+        None,
+        &[],
+    );
+    assert!(!bad_slipstream_out.status.success());
+    assert!(String::from_utf8_lossy(&bad_slipstream_out.stderr).contains("legacy-124"));
+
+    // Zero transactions may ever be broadcast by any rejected call above.
+    assert!(esplora_guard.broadcasted_txs().is_empty());
+}
+
+#[cfg(feature = "test-lengths")]
+#[test]
+fn cli_broadcast_file_reports_partial_broadcast_progress_on_failure() {
+    use lygos_qsb::spend::SpendMode;
+    use pqsb_recover::spend::{derive_test_lock, spend_test_lock};
+    use pqsb_recover::watch::{SignedSpendEntry, SignedSpendFile, SIGNED_SPEND_VERSION};
+
+    let tmp = TempDir::new("cli-bcast-partial");
+    let signed_partial_path = tmp.child("signed-partial.json");
+
+    let seed = SeedMaterial::from_mnemonic(ABANDON_MNEMONIC, "").expect("seed");
+    let network = Network::Regtest;
+    let (dest_addr, _) = regtest_p2wpkh(0x88);
+    let mut ledger = LocalLedger::ephemeral();
+    let control = Control::new();
+
+    let mut grind_entry = |index: u32| -> SignedSpendEntry {
+        let lock =
+            derive_test_lock(seed.slip21_key(), network, LockKind::Tags80, index).expect("lock");
+        let spk = lock.script_pubkey();
+        let hash = lock.script_hash();
+        let ftx = make_funding_tx(&spk, 180_000, 0);
+
+        let mut req = base_spend_request(
+            LockKind::Tags80,
+            index,
+            dest_addr.clone(),
+            None,
+            None,
+            Some(10_000),
+            SpendMode::Fresh,
+        );
+        req.dry_run = true;
+        req.offline_utxo = Some(OfflineUtxoFile {
+            network: "regtest".to_owned(),
+            kind: "tags-80".to_owned(),
+            index,
+            funding_tx_hex: hex::encode(bitcoin::consensus::serialize(&ftx)),
+            funding_vout: 0,
+            spent_txo_count: 0,
+            history_known: true,
+            suggested_fee_rates: None,
+            exported_at_unix: None,
+        });
+        let res = spend_test_lock(&lock, &req, None, None, &mut ledger, &control).expect("spend");
+        SignedSpendEntry {
+            network: "regtest".to_owned(),
+            kind: "tags-80".to_owned(),
+            index,
+            script_hash: hash,
+            funding_txid: res.funding_txid.to_string(),
+            funding_vout: res.funding_vout,
+            txid: res.txid.to_string(),
+            vsize: res.vsize,
+            fee_sats: res.fee_sats,
+            spend_mode: res.spend_mode,
+            raw_tx_sha256: SignedSpendFile::raw_tx_sha256_hex(&res.raw_tx_hex).expect("sha256"),
+            raw_tx_hex: res.raw_tx_hex,
+        }
+    };
+
+    let e1 = grind_entry(80);
+    let e2 = grind_entry(81);
+    let e3 = grind_entry(82);
+
+    let signed_file = SignedSpendFile {
+        version: SIGNED_SPEND_VERSION,
+        network: "regtest".to_owned(),
+        spends: vec![e1.clone(), e2.clone(), e3.clone()],
+    };
+    let _ = signed_file
+        .write_to_atomic(&signed_partial_path)
+        .expect("write signed-partial.json");
+
+    let esplora = MockEsploraServer::start(GENESIS_REGTEST);
+    let e2_txid: bitcoin::Txid = e2.txid.parse().expect("parse e2 txid");
+    esplora.fail_broadcast_for_txid(&e2_txid);
+
+    let out = run_cli(
+        &[
+            "--esplora",
+            &esplora.url(),
+            "--no-state",
+            "broadcast",
+            "--file",
+            signed_partial_path.to_str().expect("utf8"),
+            "--yes",
+        ],
+        None,
+        &[("NO_COLOR", "1")],
+    );
+    assert!(
+        !out.status.success(),
+        "partial broadcast failure must exit non-zero"
+    );
+
+    let broadcasted = esplora.broadcasted_txs();
+    assert_eq!(broadcasted.len(), 1);
+    assert_eq!(broadcasted[0].compute_txid().to_string(), e1.txid);
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(&e1.txid),
+        "partial broadcast error must include already-broadcast txid #1 ({}), got:\n{stderr}",
+        e1.txid
+    );
+    assert!(
+        stderr.contains(&e2.txid),
+        "partial broadcast error must include failed txid #2 ({}), got:\n{stderr}",
+        e2.txid
+    );
+    assert!(
+        stderr.contains(&e3.txid),
+        "partial broadcast error must include unattempted txid #3 ({}), got:\n{stderr}",
+        e3.txid
+    );
+    assert!(
+        stderr.contains("Do NOT re-grind"),
+        "partial broadcast error must warn against re-grinding, got:\n{stderr}"
     );
 }

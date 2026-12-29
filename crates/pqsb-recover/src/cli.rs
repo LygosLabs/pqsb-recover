@@ -10,6 +10,7 @@
     reason = "public CLI types intentionally describe the CLI contract"
 )]
 
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::io::{self, IsTerminal as _, Write as _};
@@ -35,6 +36,7 @@ use crate::chain::{
 use crate::error::{RecoverError, Result};
 use crate::gpu::{self, GpuStatus};
 use crate::ledger::{LocalLedger, SearchCheckpointRecord, SpentVaultRecord};
+use crate::qr;
 use crate::scan::{
     scan_vaults_with_progress, scan_watch_bundle_with_progress, ScanOptions, ScanReport,
     VaultStatus,
@@ -45,7 +47,11 @@ use crate::spend::{
     SpendRequest, SpendResult, SpendReview, VerifiedTxReport,
 };
 use crate::ui::{self, ColorChoice, GrindProgressConfig, ReviewCardData, ScanSpinner, Style};
-use crate::watch::{build_watch_bundle, lock_public_fields, OfflineUtxoFile, WatchBundle};
+use crate::watch::{
+    build_watch_bundle, lock_public_fields, write_raw_tx_hex_atomic, FeeSnapshot,
+    OfflineUtxoBundle, OfflineUtxoFile, SignedSpendEntry, SignedSpendFile, WatchBundle,
+    OFFLINE_UTXO_BUNDLE_VERSION, SIGNED_SPEND_VERSION,
+};
 use crate::wizard;
 
 pub(crate) const DEFAULT_KINDS_CSV: &str = "tags-80,pins-80,mpins-80-dev,legacy-124";
@@ -76,7 +82,10 @@ EXAMPLES:
   pqsb-recover --network testnet4 recover --dry-run
 
   # Guided recovery scanning deeper with custom gap limit:
-  pqsb-recover recover --gap-limit 40 --threads 8";
+  pqsb-recover recover --gap-limit 40 --threads 8
+
+  # Air-gapped offline guided wizard (zero network calls):
+  pqsb-recover --state-file /path/to/offline-usb/pqsb-state.json recover --offline-utxo utxos.json --out signed.json";
 
 const SCAN_AFTER_HELP: &str = "\
 EXAMPLES:
@@ -100,14 +109,17 @@ EXAMPLES:
   # Dry-run without broadcasting (prints signed raw transaction hex):
   pqsb-recover spend --kind tags-80 --index 0 --to <YOUR_BITCOIN_ADDRESS> --dry-run
 
-  # Air-gapped step 1 (online, seedless): export UTXO using watch bundle:
+  # Air-gapped step 1 (online, seedless): export single UTXO using watch bundle:
   pqsb-recover spend --watch-file watch.json --kind tags-80 --index 0 --save-offline-utxo utxo.json
 
-  # Air-gapped step 2 (offline): sign without any network calls:
-  pqsb-recover spend --offline-utxo utxo.json --kind tags-80 --index 0 --to <YOUR_BITCOIN_ADDRESS> --fee-rate 10";
+  # Air-gapped step 2 (offline): sign from single or batch UTXO file, save verified JSON + BBQr QR:
+  pqsb-recover spend --offline-utxo utxos.json --kind tags-80 --index 0 --to <YOUR_BITCOIN_ADDRESS> --fee-rate 10 --out signed.json --qr";
 
 const BROADCAST_AFTER_HELP: &str = "\
 EXAMPLES:
+  # Broadcast one or more SHA-256-verified signed spends from an air-gapped machine (seedless):
+  pqsb-recover broadcast --file signed.json
+
   # Rebroadcast an unbroadcast spend recorded in the local ledger (seedless):
   pqsb-recover --network mainnet broadcast --kind tags-80 --index 0 --script-hash <64_HEX_CHARS>
 
@@ -130,8 +142,19 @@ EXAMPLES:
   # Scan an exported watch bundle on an online machine without entering a seed:
   pqsb-recover --network mainnet scan-watch --watch-file watch.json
 
+  # One-pass air-gap export: scan and export all spendable UTXOs + live fee snapshot:
+  pqsb-recover --network mainnet scan-watch --watch-file watch.json --export-utxos utxos.json
+
   # Emit JSON output for scripting:
   pqsb-recover --network mainnet --json scan-watch --watch-file watch.json";
+
+const DERIVE_AFTER_HELP: &str = "\
+EXAMPLES:
+  # Derive vault metadata and verify its Lean byte-certificate:
+  pqsb-recover --network mainnet derive --kind tags-80 --index 0
+
+  # Derive vault metadata and render a terminal QR code for the vault address:
+  pqsb-recover --network mainnet derive --kind tags-80 --index 0 --qr";
 
 const STATUS_AFTER_HELP: &str = "\
 EXAMPLES:
@@ -379,6 +402,7 @@ pub enum Command {
     Doctor(DoctorArgs),
 
     /// Derive a single vault's label, address/script size, script hash, and Lean certificate status.
+    #[command(after_help = DERIVE_AFTER_HELP)]
     Derive(DeriveArgs),
 
     /// Independently verify a signed PQSB spend transaction through the pure-Rust consensus gate.
@@ -408,6 +432,18 @@ pub struct RecoverArgs {
     #[arg(long)]
     pub dry_run: bool,
 
+    /// Air-gapped offline wizard mode: load a single OfflineUtxoFile or batch OfflineUtxoBundle JSON and sign with zero network calls.
+    #[arg(long, value_name = "PATH")]
+    pub offline_utxo: Option<PathBuf>,
+
+    /// Write signed transaction(s) to a Verified SignedSpendFile JSON (or .hex for a single spend).
+    #[arg(long, value_name = "PATH", requires = "offline_utxo")]
+    pub out: Option<PathBuf>,
+
+    /// Display BBQr (B$2T) terminal QR code(s) for each signed transaction.
+    #[arg(long, requires = "offline_utxo")]
+    pub qr: bool,
+
     /// Custom Slipstream-compatible miner relay URL for nonstandard `legacy-124` spends.
     #[arg(long, value_name = "URL")]
     pub slipstream_url: Option<String>,
@@ -425,6 +461,9 @@ impl Default for RecoverArgs {
             gap_limit: 20,
             threads: 0,
             dry_run: false,
+            offline_utxo: None,
+            out: None,
+            qr: false,
             slipstream_url: None,
             slipstream_api_key_env: None,
         }
@@ -510,9 +549,17 @@ pub struct SpendArgs {
     #[arg(short = 'y', long)]
     pub yes: bool,
 
-    /// Air-gapped spend from an OfflineUtxoFile JSON (makes zero network calls).
+    /// Air-gapped spend from a single OfflineUtxoFile or batch OfflineUtxoBundle JSON (makes zero network calls).
     #[arg(long, value_name = "PATH", conflicts_with = "save_offline_utxo")]
     pub offline_utxo: Option<PathBuf>,
+
+    /// Write signed transaction to a file (.hex/.txt for raw hex, or .json for a SHA-256-verified SignedSpendFile).
+    #[arg(long, value_name = "PATH", conflicts_with = "save_offline_utxo")]
+    pub out: Option<PathBuf>,
+
+    /// Display the signed transaction as a BBQr (B$2T) terminal QR code scannable by Sparrow Wallet / Nunchuk.
+    #[arg(long, conflicts_with = "save_offline_utxo")]
+    pub qr: bool,
 
     /// Online mode: fetch UTXO + full funding tx and save JSON for air-gapped signing without spending.
     /// Pair with `--watch-file` to avoid entering a seed phrase on the online machine.
@@ -557,19 +604,31 @@ pub struct SpendArgs {
 /// Arguments for `pqsb-recover broadcast`.
 #[derive(Debug, Args)]
 pub struct BroadcastArgs {
-    /// Lock kind of the spend transaction (selects standard Esplora/RPC vs Slipstream relay).
-    #[arg(long, value_enum)]
-    pub kind: LockKindArg,
+    /// Broadcast one or more signed spends from a SHA-256-verified SignedSpendFile JSON produced by --out.
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with_all = ["kind", "index", "script_hash", "raw_tx"]
+    )]
+    pub file: Option<PathBuf>,
 
-    /// Vault derivation index in the local ledger (used when --raw-tx is omitted).
-    #[arg(long, conflicts_with = "raw_tx", required_unless_present = "raw_tx")]
+    /// Lock kind of the spend transaction (selects standard Esplora/RPC vs Slipstream relay).
+    #[arg(long, value_enum, required_unless_present = "file")]
+    pub kind: Option<LockKindArg>,
+
+    /// Vault derivation index in the local ledger (used when --raw-tx and --file are omitted).
+    #[arg(
+        long,
+        conflicts_with_all = ["raw_tx", "file"],
+        required_unless_present_any = ["raw_tx", "file"]
+    )]
     pub index: Option<u32>,
 
     /// Vault script_hash (64 hex chars) to disambiguate multiple seeds sharing `(network, kind, index)`.
     #[arg(
         long,
         value_name = "HEX",
-        conflicts_with = "raw_tx",
+        conflicts_with_all = ["raw_tx", "file"],
         requires = "index"
     )]
     pub script_hash: Option<String>,
@@ -578,7 +637,7 @@ pub struct BroadcastArgs {
     #[arg(
         long,
         value_name = "HEX_OR_FILE",
-        conflicts_with_all = ["index", "script_hash"]
+        conflicts_with_all = ["index", "script_hash", "file"]
     )]
     pub raw_tx: Option<String>,
 
@@ -621,6 +680,10 @@ pub struct ScanWatchArgs {
     /// Path to a WatchBundle JSON file exported by `pqsb-recover export-watch`.
     #[arg(long, alias = "bundle", value_name = "PATH")]
     pub watch_file: PathBuf,
+
+    /// One-pass air-gap export: fetch funding txs and live fee rates for all spendable single-UTXO vaults into a batch OfflineUtxoBundle JSON.
+    #[arg(long, value_name = "PATH")]
+    pub export_utxos: Option<PathBuf>,
 }
 
 /// Arguments for `pqsb-recover status`.
@@ -645,6 +708,10 @@ pub struct DeriveArgs {
     /// Vault index to derive.
     #[arg(long)]
     pub index: u32,
+
+    /// Display a terminal QR code for the derived vault address.
+    #[arg(long)]
+    pub qr: bool,
 }
 
 /// Arguments for `pqsb-recover verify-tx`.
@@ -676,11 +743,23 @@ struct ExportWatchFileOutput {
     out: String,
     network: String,
     entries: usize,
+    sha256: String,
+}
+
+#[derive(Serialize)]
+struct ScanWatchExportOutput<'a> {
+    path: String,
+    sha256: String,
+    exported_count: usize,
+    skipped_count: usize,
+    suggested_fee_rates: Option<FeeSnapshot>,
+    report: &'a ScanReport,
 }
 
 #[derive(Serialize)]
 struct SavedOfflineUtxoOutput {
     path: String,
+    sha256: String,
     network: String,
     kind: String,
     index: u32,
@@ -689,9 +768,11 @@ struct SavedOfflineUtxoOutput {
     value_sats: u64,
     spent_txo_count: u64,
     history_known: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    suggested_fee_rates: Option<FeeSnapshot>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct BroadcastOutput {
     network: Network,
     kind: LockKind,
@@ -701,6 +782,13 @@ struct BroadcastOutput {
     broadcast: bool,
     broadcast_via: String,
     ledger_updated: bool,
+}
+
+#[derive(Serialize)]
+struct BroadcastFileOutput {
+    network: Network,
+    broadcast_count: usize,
+    results: Vec<BroadcastOutput>,
 }
 
 /// Redacted summary of a spent vault for `status` output (omits raw tx hex).
@@ -1042,6 +1130,91 @@ fn cmd_scan(cli: &Cli, args: &ScanArgs, control: &Control) -> Result<()> {
     render_scan_report_styled(&report, cli.json, cli.quiet, cli.stdout_style(), None, true)
 }
 
+fn snapshot_fee_rates(backend: &dyn ChainBackend) -> Option<FeeSnapshot> {
+    match (
+        backend.fee_rate(1),
+        backend.fee_rate(3),
+        backend.fee_rate(6),
+    ) {
+        (Ok(fast_1b), Ok(medium_3b), Ok(economy_6b)) => Some(FeeSnapshot {
+            fast_1b,
+            medium_3b,
+            economy_6b,
+        }),
+        _ => None,
+    }
+}
+
+pub(crate) fn format_fee_snapshot(snap: FeeSnapshot) -> String {
+    format!(
+        "1b={} / 3b={} / 6b={} sat/vB",
+        snap.fast_1b, snap.medium_3b, snap.economy_6b
+    )
+}
+
+pub(crate) fn is_raw_hex_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("hex") || ext.eq_ignore_ascii_case("txt"))
+}
+
+pub(crate) fn reject_online_flags_for_offline(
+    cli: &Cli,
+    slipstream_url: Option<&str>,
+    slipstream_api_key_env: Option<&str>,
+) -> Result<()> {
+    let mut bad = Vec::new();
+    if cli.esplora.is_some() {
+        bad.push("--esplora");
+    }
+    if cli.rpc_url.is_some() {
+        bad.push("--rpc-url");
+    }
+    if cli.rpc_user.is_some() {
+        bad.push("--rpc-user");
+    }
+    if cli.rpc_pass_env.is_some() {
+        bad.push("--rpc-pass-env");
+    }
+    if cli.rpc_cookie.is_some() {
+        bad.push("--rpc-cookie");
+    }
+    if slipstream_url.is_some() {
+        bad.push("--slipstream-url");
+    }
+    if slipstream_api_key_env.is_some() {
+        bad.push("--slipstream-api-key-env");
+    }
+    if !bad.is_empty() {
+        return Err(RecoverError::InvalidInput(format!(
+            "--offline-utxo makes zero network calls and cannot be combined with online flag(s): {}",
+            bad.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn build_signed_spend_entry(
+    result: &SpendResult,
+    script_hash: String,
+) -> Result<SignedSpendEntry> {
+    let raw_tx_sha256 = SignedSpendFile::raw_tx_sha256_hex(&result.raw_tx_hex)?;
+    Ok(SignedSpendEntry {
+        network: result.network.label().to_owned(),
+        kind: result.kind.id().to_owned(),
+        index: result.index,
+        script_hash,
+        funding_txid: result.funding_txid.to_string(),
+        funding_vout: result.funding_vout,
+        txid: result.txid.to_string(),
+        vsize: result.vsize,
+        fee_sats: result.fee_sats,
+        spend_mode: result.spend_mode.clone(),
+        raw_tx_hex: result.raw_tx_hex.clone(),
+        raw_tx_sha256,
+    })
+}
+
 fn cmd_scan_watch(cli: &Cli, args: &ScanWatchArgs, control: &Control) -> Result<()> {
     let bundle = WatchBundle::read_from(&args.watch_file)?;
     let bundle_network = Network::from_label(&bundle.network)?;
@@ -1073,6 +1246,17 @@ fn cmd_scan_watch(cli: &Cli, args: &ScanWatchArgs, control: &Control) -> Result<
         })?;
     spinner.finish();
 
+    if let Some(out_path) = &args.export_utxos {
+        return export_utxos_from_scan(
+            cli,
+            &args.watch_file,
+            &bundle,
+            &report,
+            backend.as_ref(),
+            out_path,
+        );
+    }
+
     render_scan_report_styled(
         &report,
         cli.json,
@@ -1081,6 +1265,222 @@ fn cmd_scan_watch(cli: &Cli, args: &ScanWatchArgs, control: &Control) -> Result<
         Some(&args.watch_file),
         true,
     )
+}
+
+fn fetch_verified_offline_utxo(
+    bundle: &WatchBundle,
+    vault: &crate::scan::DiscoveredVault,
+    backend: &dyn ChainBackend,
+    suggested_fee_rates: Option<FeeSnapshot>,
+    exported_at_unix: Option<u64>,
+) -> Result<OfflineUtxoFile> {
+    let utxo = vault
+        .utxos
+        .first()
+        .ok_or_else(|| RecoverError::SafetyCheck("unexpected empty UTXO list".to_owned()))?;
+    let watch_entry = bundle
+        .entries
+        .iter()
+        .find(|e| {
+            e.kind == vault.kind.id()
+                && e.index == vault.index
+                && e.script_hash == vault.script_hash
+        })
+        .ok_or_else(|| {
+            RecoverError::SafetyCheck(format!(
+                "watch bundle is missing entry for {}/{}",
+                vault.kind.id(),
+                vault.index
+            ))
+        })?;
+    let expected_spk = hex::decode(&watch_entry.script_pubkey_hex).map_err(|e| {
+        RecoverError::InvalidInput(format!(
+            "invalid script_pubkey_hex for {}/{}: {e}",
+            vault.kind.id(),
+            vault.index
+        ))
+    })?;
+
+    let funding_tx = backend.raw_tx_at_height(&utxo.txid, utxo.block_height)?;
+    let funding = Funding::from_tx(&funding_tx, utxo.vout)?;
+    if funding.outpoint().txid != utxo.txid {
+        return Err(RecoverError::SafetyCheck(format!(
+            "fetched funding transaction txid {} does not match UTXO txid {}",
+            funding.outpoint().txid,
+            utxo.txid
+        )));
+    }
+    if funding.amount() != utxo.value {
+        return Err(RecoverError::SafetyCheck(format!(
+            "funding transaction output value {} sats disagrees with UTXO listing {} sats",
+            funding.amount(),
+            utxo.value
+        )));
+    }
+    if funding.script_pubkey() != expected_spk.as_slice() {
+        return Err(RecoverError::SafetyCheck(format!(
+            "funding transaction output scriptPubKey does not match watch entry {}/{}",
+            vault.kind.id(),
+            vault.index
+        )));
+    }
+
+    Ok(OfflineUtxoFile {
+        network: bundle.network.clone(),
+        kind: vault.kind.id().to_owned(),
+        index: vault.index,
+        funding_tx_hex: hex::encode(bitcoin::consensus::serialize(&funding_tx)),
+        funding_vout: utxo.vout,
+        spent_txo_count: vault.spent_txo_count,
+        history_known: vault.history_known,
+        suggested_fee_rates,
+        exported_at_unix,
+    })
+}
+
+fn ensure_watch_bundle_unique_slots(watch_file: &Path, bundle: &WatchBundle) -> Result<()> {
+    let mut seen_watch_slots: HashSet<(LockKind, u32)> =
+        HashSet::with_capacity(bundle.entries.len());
+    for entry in &bundle.entries {
+        let kind = LockKind::from_id(&entry.kind)?;
+        if !seen_watch_slots.insert((kind, entry.index)) {
+            return Err(RecoverError::SafetyCheck(format!(
+                "watch bundle '{}' contains duplicate entry for {}/{}; refusing to export offline UTXOs",
+                watch_file.display(),
+                entry.kind,
+                entry.index
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn export_utxos_from_scan(
+    cli: &Cli,
+    watch_file: &Path,
+    bundle: &WatchBundle,
+    report: &ScanReport,
+    backend: &dyn ChainBackend,
+    out_path: &Path,
+) -> Result<()> {
+    ensure_watch_bundle_unique_slots(watch_file, bundle)?;
+
+    let suggested_fee_rates = snapshot_fee_rates(backend);
+    let exported_at_unix = Some(LocalLedger::unix_now());
+
+    let mut utxos = Vec::new();
+    let mut seen_exported: HashSet<(LockKind, u32)> = HashSet::new();
+    let mut skipped_count = 0usize;
+
+    for vault in &report.vaults {
+        let is_spendable_single = vault.status == VaultStatus::Funded
+            && vault.utxos.len() == 1
+            && vault.spent_txo_count == 0
+            && !vault.locally_burned;
+        if !is_spendable_single {
+            skipped_count = skipped_count.saturating_add(1);
+            continue;
+        }
+        if !seen_exported.insert((vault.kind, vault.index)) {
+            return Err(RecoverError::SafetyCheck(format!(
+                "duplicate spendable vault {}/{} encountered while exporting offline UTXOs",
+                vault.kind.id(),
+                vault.index
+            )));
+        }
+        utxos.push(fetch_verified_offline_utxo(
+            bundle,
+            vault,
+            backend,
+            suggested_fee_rates,
+            exported_at_unix,
+        )?);
+    }
+
+    if utxos.is_empty() {
+        if !cli.json {
+            render_scan_report_styled(
+                report,
+                false,
+                cli.quiet,
+                cli.stdout_style(),
+                Some(watch_file),
+                false,
+            )?;
+        }
+        return Err(RecoverError::InvalidInput(
+            "no spendable single-UTXO vaults found to export (check warnings for burned or multi-UTXO vaults)"
+                .to_owned(),
+        ));
+    }
+
+    let exported_count = utxos.len();
+    let utxo_bundle = OfflineUtxoBundle {
+        version: OFFLINE_UTXO_BUNDLE_VERSION,
+        network: bundle.network.clone(),
+        suggested_fee_rates,
+        exported_at_unix,
+        utxos,
+    };
+    let sha256 = utxo_bundle.write_to_atomic(out_path)?;
+
+    if cli.json {
+        let out = ScanWatchExportOutput {
+            path: out_path.display().to_string(),
+            sha256,
+            exported_count,
+            skipped_count,
+            suggested_fee_rates,
+            report,
+        };
+        return print_json(&out);
+    }
+
+    let style = cli.stdout_style();
+    render_scan_report_styled(report, false, cli.quiet, style, Some(watch_file), false)?;
+    render_exported_utxo_bundle(
+        out_path,
+        &sha256,
+        exported_count,
+        skipped_count,
+        suggested_fee_rates,
+        style,
+    );
+    Ok(())
+}
+
+fn render_exported_utxo_bundle(
+    out_path: &Path,
+    sha256: &str,
+    exported_count: usize,
+    skipped_count: usize,
+    suggested_fee_rates: Option<FeeSnapshot>,
+    style: Style,
+) {
+    let skipped_note = if skipped_count > 0 {
+        format!(" ({skipped_count} non-exportable skipped)")
+    } else {
+        String::new()
+    };
+    let fees_line = suggested_fee_rates.map_or_else(
+        || "unavailable (enter custom sat/vB offline)".to_owned(),
+        format_fee_snapshot,
+    );
+
+    println!();
+    println!("{}", style.green_bold("Exported Offline UTXO Bundle"));
+    println!("  {} {}", label_col(style, "Path:", 12), out_path.display());
+    println!(
+        "  {} {exported_count} spendable single-UTXO vault(s){skipped_note}",
+        label_col(style, "Vaults:", 12),
+    );
+    println!("  {} {fees_line}", label_col(style, "Fee rates:", 12));
+    println!("  {} {sha256}", label_col(style, "SHA-256:", 12));
+    println!(
+        "\n{}\n  pqsb-recover recover --offline-utxo {} --out signed.json",
+        style.white_bold("Next step (on the air-gapped machine):"),
+        ui::shell_quote_path(out_path),
+    );
 }
 
 fn cmd_export_watch(cli: &Cli, args: &ExportWatchArgs) -> Result<()> {
@@ -1105,12 +1505,13 @@ fn cmd_export_watch(cli: &Cli, args: &ExportWatchArgs) -> Result<()> {
     )?;
 
     if let Some(out_path) = &args.out {
-        bundle.write_to(out_path)?;
+        let sha256 = bundle.write_to_atomic(out_path)?;
         if cli.json {
             let summary = ExportWatchFileOutput {
                 out: out_path.display().to_string(),
                 network: bundle.network,
                 entries: bundle.entries.len(),
+                sha256,
             };
             print_json(&summary)?;
         } else {
@@ -1122,6 +1523,7 @@ fn cmd_export_watch(cli: &Cli, args: &ExportWatchArgs) -> Result<()> {
                 style.network_badge(network),
                 out_path.display()
             );
+            println!("{} {sha256}", label_col(style, "SHA-256:", 10));
         }
     } else {
         print_json(&bundle)?;
@@ -1131,6 +1533,12 @@ fn cmd_export_watch(cli: &Cli, args: &ExportWatchArgs) -> Result<()> {
 }
 
 fn cmd_derive(cli: &Cli, args: &DeriveArgs) -> Result<()> {
+    if args.qr && cli.json {
+        return Err(RecoverError::InvalidInput(
+            "--qr cannot be combined with --json".to_owned(),
+        ));
+    }
+
     let network = cli.effective_network();
     let kind: LockKind = args.kind.into();
     let seed = SeedMaterial::load(&cli.seed_source(), true, cli.no_passphrase)?;
@@ -1139,7 +1547,21 @@ fn cmd_derive(cli: &Cli, args: &DeriveArgs) -> Result<()> {
     if cli.json {
         print_json(&info)?;
     } else {
-        print_derived_vault(&info, &seed.master_fingerprint_hex(), cli.stdout_style());
+        let style = cli.stdout_style();
+        print_derived_vault(&info, &seed.master_fingerprint_hex(), style);
+        if args.qr {
+            if let Some(addr) = &info.address {
+                let rendered = qr::render_address_qr_styled(addr, style.is_enabled())?;
+                println!("\n{rendered}");
+            } else {
+                println!(
+                    "\n{}",
+                    style.dim(
+                        "Note: legacy-124 bare scripts have no standard Bitcoin address to encode as a QR code."
+                    )
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -1764,63 +2186,193 @@ fn init_spend_gpu_session(cli: &Cli, stderr_style: Style) -> gpu::GpuSession {
     session
 }
 
-fn cmd_spend(
+fn load_offline_utxo_entry(
     cli: &Cli,
     args: &SpendArgs,
-    control: &Control,
-    search_active: &AtomicBool,
-) -> Result<()> {
-    let network = cli.effective_network();
-    let kind: LockKind = args.kind.into();
-    let vout_filter = args.outpoint.as_deref().map(parse_outpoint).transpose()?;
-
-    if let Some(save_path) = &args.save_offline_utxo {
-        return cmd_save_offline_utxo(cli, args, network, kind, vout_filter, save_path);
+    kind: LockKind,
+    offline_path: &Path,
+) -> Result<(Network, OfflineUtxoFile)> {
+    let bundle = OfflineUtxoBundle::read_any(offline_path)?;
+    let bundle_net = Network::from_label(&bundle.network)?;
+    if let Some(req_net) = cli
+        .network
+        .map(Network::from)
+        .filter(|&net| net != bundle_net)
+    {
+        return Err(RecoverError::NetworkMismatch(format!(
+            "offline UTXO file '{}' is for {bundle_net}, but --network requested {req_net}",
+            offline_path.display()
+        )));
     }
 
-    let destination = args.to.clone().ok_or_else(|| {
-        RecoverError::InvalidInput(
-            "--to <ADDRESS> is required for spending (omit only when using --save-offline-utxo)"
-                .to_owned(),
-        )
-    })?;
+    let mut matching: Vec<OfflineUtxoFile> = bundle
+        .utxos
+        .into_iter()
+        .filter(|entry| {
+            entry.network == bundle_net.label()
+                && entry.kind == kind.id()
+                && entry.index == args.index
+        })
+        .collect();
 
-    let mode = default_spend_mode(args.mode);
-    let offline_utxo = args
-        .offline_utxo
+    if matching.is_empty() {
+        return Err(RecoverError::InvalidInput(format!(
+            "offline UTXO file '{}' does not contain an entry for {}/{}/{}",
+            offline_path.display(),
+            bundle_net.label(),
+            kind.id(),
+            args.index
+        )));
+    }
+
+    if matching.len() > 1 {
+        return Err(RecoverError::SafetyCheck(format!(
+            "offline UTXO file '{}' contains {} duplicate entries for {}/{}/{}",
+            offline_path.display(),
+            matching.len(),
+            bundle_net.label(),
+            kind.id(),
+            args.index
+        )));
+    }
+
+    let sole = matching.pop().ok_or_else(|| {
+        RecoverError::SafetyCheck("unexpected empty offline UTXO match".to_owned())
+    })?;
+    Ok((bundle_net, sole))
+}
+
+fn persist_single_spend_output(
+    out_path: &Path,
+    result: &SpendResult,
+    script_hash: String,
+) -> Result<(String, bool)> {
+    if is_raw_hex_path(out_path) {
+        let sha256 = write_raw_tx_hex_atomic(out_path, &result.raw_tx_hex)?;
+        Ok((sha256, true))
+    } else {
+        let entry = build_signed_spend_entry(result, script_hash)?;
+        let file = SignedSpendFile {
+            version: SIGNED_SPEND_VERSION,
+            network: result.network.label().to_owned(),
+            spends: vec![entry],
+        };
+        let sha256 = file.write_to_atomic(out_path)?;
+        Ok((sha256, false))
+    }
+}
+
+fn print_saved_spend_summary(
+    out_path: &Path,
+    sha256: &str,
+    is_raw_hex: bool,
+    result: &SpendResult,
+    style: Style,
+) {
+    let quoted = ui::shell_quote_path(out_path);
+    println!();
+    println!(
+        "{} {}",
+        label_col(style, "Saved to:", 15),
+        out_path.display()
+    );
+    println!("{}{sha256}", label_col(style, "SHA-256:", 15));
+    let cmd = if is_raw_hex {
+        format!(
+            "pqsb-recover --network {} broadcast --kind {} --raw-tx {quoted}",
+            result.network.label(),
+            result.kind.id(),
+        )
+    } else {
+        format!("pqsb-recover broadcast --file {quoted}")
+    };
+    println!(
+        "{}\n  {cmd}",
+        style.white_bold("Broadcast on the online machine:"),
+    );
+    if result.kind.family() == Family::Legacy {
+        println!(
+            "  {}",
+            style.dim(
+                "Note: legacy-124 is a nonstandard bare script (add --slipstream-url / --slipstream-api-key-env for MARA Slipstream)."
+            )
+        );
+    }
+}
+
+fn emit_spend_outputs(
+    cli: &Cli,
+    args: &SpendArgs,
+    result: &SpendResult,
+    prepared_script_hash: String,
+) -> Result<()> {
+    let saved = args
+        .out
         .as_deref()
-        .map(OfflineUtxoFile::read_from)
+        .map(|out_path| {
+            persist_single_spend_output(out_path, result, prepared_script_hash)
+                .map(|(sha256, is_raw_hex)| (out_path, sha256, is_raw_hex))
+        })
         .transpose()?;
 
-    let is_offline = offline_utxo.is_some();
-    let dry_run = args.dry_run || is_offline;
-    let SpendTransports { backend, relay } =
-        build_spend_transports(cli, args, network, kind, is_offline, dry_run)?;
-
-    let mut ledger = cli.open_ledger()?;
-    let seed = SeedMaterial::load(&cli.seed_source(), true, cli.no_passphrase)?;
-    let stderr_style = cli.stderr_style();
-    if !cli.json && !cli.quiet {
-        eprintln!("{}", format_seed_loaded_line(&seed, stderr_style));
+    if cli.json {
+        print_json(result)?;
+        if let Some((out_path, sha256, _)) = saved {
+            if !cli.quiet {
+                eprintln!(
+                    "Saved signed transaction to {} (SHA-256: {sha256})",
+                    out_path.display()
+                );
+            }
+        }
+        return Ok(());
     }
 
-    let req = build_spend_request(
-        cli,
-        args,
-        network,
-        destination,
-        mode,
-        vout_filter,
-        offline_utxo,
-    );
-    let prepared = prepare_spend(
-        seed.slip21_key(),
-        &req,
-        backend.as_deref(),
-        relay.as_ref(),
-        &mut ledger,
-    )?;
+    let style = cli.stdout_style();
+    print_spend_result_styled(result, style);
+    if let Some((out_path, sha256, is_raw_hex)) = saved {
+        print_saved_spend_summary(out_path, &sha256, is_raw_hex, result, style);
+    }
+    if args.qr {
+        let stderr_style = cli.stderr_style();
+        if result.kind.family() == Family::Legacy && !cli.quiet {
+            eprintln!(
+                "\n{} legacy-124 spends are nonstandard (~10 KB bare script) and cannot be broadcast via Sparrow/Nunchuk P2P; submit to a miner via signed.json / MARA Slipstream.",
+                stderr_style.yellow_bold("WARNING:"),
+            );
+        }
+        let raw_bytes = hex::decode(&result.raw_tx_hex).map_err(|e| {
+            RecoverError::SafetyCheck(format!("internal raw_tx_hex decode failed: {e}"))
+        })?;
+        let label = format!("{} #{}", result.kind.id(), result.index);
+        qr::display_bbqr_tx_styled(
+            &raw_bytes,
+            &label,
+            ui::is_interactive_tty(),
+            stderr_style.is_enabled(),
+        )?;
+    }
+    Ok(())
+}
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "helper encapsulates spend execution with prepared state, transports, ledger, and progress controls"
+)]
+fn run_prepared_cli_spend(
+    cli: &Cli,
+    args: &SpendArgs,
+    network: Network,
+    kind: LockKind,
+    mode: SpendMode,
+    is_offline: bool,
+    prepared: crate::spend::PreparedSpend,
+    transports: &SpendTransports,
+    ledger: &mut LocalLedger,
+    control: &Control,
+    search_active: &AtomicBool,
+) -> Result<SpendResult> {
+    let stderr_style = cli.stderr_style();
     let gpu_session = init_spend_gpu_session(cli, stderr_style);
     let gpu_summary = gpu_session.active_summary();
 
@@ -1864,21 +2416,102 @@ fn cmd_spend(
     let result = ui::with_grind_progress(progress_cfg, control, || {
         execute_prepared_spend(
             prepared,
-            backend.as_deref(),
-            relay.as_ref(),
-            &mut ledger,
+            transports.backend.as_deref(),
+            transports.relay.as_ref(),
+            ledger,
             control,
             Some(search_active),
         )
     })?;
     drop(gpu_session);
+    Ok(result)
+}
 
-    if cli.json {
-        print_json(&result)?;
-    } else {
-        print_spend_result_styled(&result, cli.stdout_style());
+fn cmd_spend(
+    cli: &Cli,
+    args: &SpendArgs,
+    control: &Control,
+    search_active: &AtomicBool,
+) -> Result<()> {
+    if args.qr && cli.json {
+        return Err(RecoverError::InvalidInput(
+            "--qr cannot be combined with --json".to_owned(),
+        ));
     }
-    Ok(())
+    if args.offline_utxo.is_some() {
+        reject_online_flags_for_offline(
+            cli,
+            args.slipstream_url.as_deref(),
+            args.slipstream_api_key_env.as_deref(),
+        )?;
+    }
+
+    let kind: LockKind = args.kind.into();
+    let vout_filter = args.outpoint.as_deref().map(parse_outpoint).transpose()?;
+
+    if let Some(save_path) = &args.save_offline_utxo {
+        let network = cli.effective_network();
+        return cmd_save_offline_utxo(cli, args, network, kind, vout_filter, save_path);
+    }
+
+    let destination = args.to.clone().ok_or_else(|| {
+        RecoverError::InvalidInput(
+            "--to <ADDRESS> is required for spending (omit only when using --save-offline-utxo)"
+                .to_owned(),
+        )
+    })?;
+
+    let mode = default_spend_mode(args.mode);
+    let (network, offline_utxo) = if let Some(offline_path) = &args.offline_utxo {
+        let (net, entry) = load_offline_utxo_entry(cli, args, kind, offline_path)?;
+        (net, Some(entry))
+    } else {
+        (cli.effective_network(), None)
+    };
+
+    let is_offline = offline_utxo.is_some();
+    let dry_run = args.dry_run || is_offline;
+    let transports = build_spend_transports(cli, args, network, kind, is_offline, dry_run)?;
+
+    let mut ledger = cli.open_ledger()?;
+    let seed = SeedMaterial::load(&cli.seed_source(), true, cli.no_passphrase)?;
+    if !cli.json && !cli.quiet {
+        eprintln!("{}", format_seed_loaded_line(&seed, cli.stderr_style()));
+    }
+
+    let req = build_spend_request(
+        cli,
+        args,
+        network,
+        destination,
+        mode,
+        vout_filter,
+        offline_utxo,
+    );
+    let prepared = prepare_spend(
+        seed.slip21_key(),
+        &req,
+        transports.backend.as_deref(),
+        transports.relay.as_ref(),
+        &mut ledger,
+    )?;
+    let prepared_script_hash = prepared.review().script_hash.clone();
+
+    let result = run_prepared_cli_spend(
+        cli,
+        args,
+        network,
+        kind,
+        mode,
+        is_offline,
+        prepared,
+        &transports,
+        &mut ledger,
+        control,
+        search_active,
+    )?;
+
+    emit_spend_outputs(cli, args, &result, prepared_script_hash)
 }
 
 fn default_spend_mode(explicit: Option<SpendModeArg>) -> SpendMode {
@@ -2010,8 +2643,17 @@ fn load_ledger_tx_for_broadcast(
 }
 
 fn cmd_broadcast(cli: &Cli, args: &BroadcastArgs) -> Result<()> {
+    if let Some(file_path) = &args.file {
+        return cmd_broadcast_file(cli, args, file_path);
+    }
+
     let network = cli.effective_network();
-    let kind: LockKind = args.kind.into();
+    let kind: LockKind = args
+        .kind
+        .ok_or_else(|| {
+            RecoverError::InvalidInput("--kind is required unless --file is specified".to_owned())
+        })?
+        .into();
     if kind.family() != Family::Legacy
         && (args.slipstream_url.is_some() || args.slipstream_api_key_env.is_some())
     {
@@ -2057,6 +2699,352 @@ fn cmd_broadcast(cli: &Cli, args: &BroadcastArgs) -> Result<()> {
         ledger_updated: true,
     };
     render_broadcast_output(&out, cli.json, cli.stdout_style())
+}
+
+fn confirm_broadcast_file_if_interactive(
+    cli: &Cli,
+    args: &BroadcastArgs,
+    file_network: Network,
+    decoded: &[(SignedSpendEntry, LockKind, Transaction)],
+    std_transport: Option<&BroadcastTransport>,
+    legacy_transport: Option<&BroadcastTransport>,
+) -> Result<()> {
+    if !ui::is_interactive_tty() || args.yes || cli.json {
+        return Ok(());
+    }
+    let style = cli.stderr_style();
+    let total = decoded.len();
+    for (idx, (entry, kind, tx)) in decoded.iter().enumerate() {
+        let transport_desc = match kind.family() {
+            Family::Pins => std_transport.map_or_default(BroadcastTransport::description),
+            Family::Legacy => legacy_transport.map_or_default(BroadcastTransport::description),
+        };
+        if total > 1 {
+            eprintln!(
+                "\n{}",
+                style.white_bold(&format!(
+                    "--- Signed Spend {}/{total} ({} #{}) ---",
+                    idx.saturating_add(1),
+                    entry.kind,
+                    entry.index,
+                ))
+            );
+        } else {
+            eprintln!();
+        }
+        let review = format_broadcast_review(file_network, *kind, tx, &transport_desc, style);
+        eprintln!("{review}");
+    }
+    eprintln!();
+    if !ui::confirm_default_no(
+        &format!("Broadcast {total} signed transaction(s) now?"),
+        style,
+    )? {
+        return Err(RecoverError::Cancelled);
+    }
+    Ok(())
+}
+
+type DecodedSignedSpend = (SignedSpendEntry, LockKind, Transaction);
+
+fn decode_signed_spend_file(
+    cli: &Cli,
+    file_path: &Path,
+) -> Result<(Network, Vec<DecodedSignedSpend>)> {
+    let signed_file = SignedSpendFile::read_and_verify(file_path)?;
+    let file_network = Network::from_label(&signed_file.network)?;
+    if let Some(req_net) = cli
+        .network
+        .map(Network::from)
+        .filter(|&net| net != file_network)
+    {
+        return Err(RecoverError::NetworkMismatch(format!(
+            "signed spend file '{}' is for {file_network}, but --network requested {req_net}",
+            file_path.display()
+        )));
+    }
+
+    let mut decoded = Vec::with_capacity(signed_file.spends.len());
+    for entry in signed_file.spends {
+        let kind = LockKind::from_id(&entry.kind)?;
+        let raw_bytes = hex::decode(&entry.raw_tx_hex).map_err(|e| {
+            RecoverError::SafetyCheck(format!("invalid raw_tx_hex in signed spend file: {e}"))
+        })?;
+        let tx: Transaction = bitcoin::consensus::deserialize(&raw_bytes).map_err(|e| {
+            RecoverError::SafetyCheck(format!("failed to deserialize signed spend tx: {e}"))
+        })?;
+        decoded.push((entry, kind, tx));
+    }
+
+    Ok((file_network, decoded))
+}
+
+fn build_file_broadcast_transports(
+    cli: &Cli,
+    args: &BroadcastArgs,
+    file_network: Network,
+    decoded: &[DecodedSignedSpend],
+) -> Result<(Option<BroadcastTransport>, Option<BroadcastTransport>)> {
+    let has_pins = decoded
+        .iter()
+        .any(|(_, kind, _)| kind.family() == Family::Pins);
+    let has_legacy = decoded
+        .iter()
+        .any(|(_, kind, _)| kind.family() == Family::Legacy);
+
+    if !has_legacy && (args.slipstream_url.is_some() || args.slipstream_api_key_env.is_some()) {
+        return Err(RecoverError::InvalidInput(
+            "--slipstream-url and --slipstream-api-key-env apply only to legacy-124 spends, but the signed spend file contains no legacy-124 entries"
+                .to_owned(),
+        ));
+    }
+
+    let std_transport = if has_pins {
+        Some(build_broadcast_transport(
+            cli,
+            args,
+            file_network,
+            LockKind::Tags80,
+        )?)
+    } else {
+        None
+    };
+    let legacy_transport = if has_legacy {
+        Some(build_broadcast_transport(
+            cli,
+            args,
+            file_network,
+            LockKind::Legacy124,
+        )?)
+    } else {
+        None
+    };
+    Ok((std_transport, legacy_transport))
+}
+
+fn print_partial_broadcast_summary_stderr(
+    total: usize,
+    results: &[BroadcastOutput],
+    failed: &SignedSpendEntry,
+    remaining: &[DecodedSignedSpend],
+    style: Style,
+) {
+    eprintln!(
+        "\n{} {} of {total} transaction(s) were ALREADY broadcast before failure:",
+        style.red_bold("PARTIAL BROADCAST:"),
+        results.len(),
+    );
+    for item in results {
+        let idx_str = item.index.map_or_default(|i| format!(" #{i}"));
+        eprintln!(
+            "  {} {}{idx_str}: {} (via {})",
+            style.green_bold("[BROADCAST]"),
+            item.kind.id(),
+            item.txid,
+            item.broadcast_via,
+        );
+    }
+    eprintln!(
+        "  {} {} #{}: {}",
+        style.red_bold("[FAILED]   "),
+        failed.kind,
+        failed.index,
+        failed.txid,
+    );
+    for (entry, _, _) in remaining {
+        eprintln!(
+            "  {} {} #{}: {}",
+            style.yellow_bold("[PENDING]  "),
+            entry.kind,
+            entry.index,
+            entry.txid,
+        );
+    }
+    eprintln!(
+        "{}",
+        style.yellow("Do NOT re-grind already-broadcast vaults; only retry the failed/pending transaction(s).")
+    );
+}
+
+fn enrich_partial_broadcast_error(
+    err: &RecoverError,
+    results: &[BroadcastOutput],
+    failed: &SignedSpendEntry,
+    remaining: &[DecodedSignedSpend],
+) -> RecoverError {
+    let succeeded_list = results
+        .iter()
+        .map(|r| {
+            let idx_str = r.index.map_or_default(|i| format!(" #{i}"));
+            format!(
+                "{}{idx_str} txid {} (via {})",
+                r.kind.id(),
+                r.txid,
+                r.broadcast_via
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let pending_suffix = if remaining.is_empty() {
+        String::new()
+    } else {
+        let rem_list = remaining
+            .iter()
+            .map(|(e, _, _)| format!("{} #{} txid {}", e.kind, e.index, e.txid))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(" Not attempted ({}): {rem_list}.", remaining.len())
+    };
+
+    let detail = format!(
+        "partial broadcast failure on {} #{} (txid {}): {err}. Already broadcast ({}): {succeeded_list}.{pending_suffix} Do NOT re-grind already-broadcast vaults.",
+        failed.kind,
+        failed.index,
+        failed.txid,
+        results.len(),
+    );
+
+    match err {
+        RecoverError::Relay(_) => RecoverError::Relay(detail),
+        RecoverError::SafetyCheck(_) => RecoverError::SafetyCheck(detail),
+        _ => RecoverError::Chain(detail),
+    }
+}
+
+fn broadcast_single_decoded_entry(
+    file_network: Network,
+    entry: &SignedSpendEntry,
+    kind: LockKind,
+    tx: &Transaction,
+    std_transport: Option<&BroadcastTransport>,
+    legacy_transport: Option<&BroadcastTransport>,
+) -> Result<BroadcastOutput> {
+    let transport = match kind.family() {
+        Family::Pins => std_transport,
+        Family::Legacy => legacy_transport,
+    }
+    .ok_or_else(|| {
+        RecoverError::SafetyCheck(format!("missing broadcast transport for {}", kind.id()))
+    })?;
+    let (txid, broadcast_via) = transport.broadcast(tx)?;
+    if txid.to_string() != entry.txid {
+        return Err(RecoverError::SafetyCheck(format!(
+            "broadcast transport returned txid {txid}, expected signed spend file txid {}",
+            entry.txid
+        )));
+    }
+    Ok(BroadcastOutput {
+        network: file_network,
+        kind,
+        index: Some(entry.index),
+        script_hash: Some(entry.script_hash.clone()),
+        txid,
+        broadcast: true,
+        broadcast_via,
+        ledger_updated: false,
+    })
+}
+
+fn cmd_broadcast_file(cli: &Cli, args: &BroadcastArgs, file_path: &Path) -> Result<()> {
+    let (file_network, decoded) = decode_signed_spend_file(cli, file_path)?;
+    let (std_transport, legacy_transport) =
+        build_file_broadcast_transports(cli, args, file_network, &decoded)?;
+
+    confirm_broadcast_file_if_interactive(
+        cli,
+        args,
+        file_network,
+        &decoded,
+        std_transport.as_ref(),
+        legacy_transport.as_ref(),
+    )?;
+
+    let mut results = Vec::with_capacity(decoded.len());
+    for (idx, (entry, kind, tx)) in decoded.iter().enumerate() {
+        match broadcast_single_decoded_entry(
+            file_network,
+            entry,
+            *kind,
+            tx,
+            std_transport.as_ref(),
+            legacy_transport.as_ref(),
+        ) {
+            Ok(out) => results.push(out),
+            Err(err) if !results.is_empty() => {
+                let remaining = decoded.get(idx.saturating_add(1)..).unwrap_or_default();
+                if !cli.json {
+                    print_partial_broadcast_summary_stderr(
+                        decoded.len(),
+                        &results,
+                        entry,
+                        remaining,
+                        cli.stderr_style(),
+                    );
+                }
+                return Err(enrich_partial_broadcast_error(
+                    &err, &results, entry, remaining,
+                ));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    render_broadcast_file_output(
+        file_path,
+        file_network,
+        &results,
+        cli.json,
+        cli.stdout_style(),
+    )
+}
+
+fn render_broadcast_file_output(
+    file_path: &Path,
+    network: Network,
+    results: &[BroadcastOutput],
+    as_json: bool,
+    style: Style,
+) -> Result<()> {
+    if as_json {
+        let out = BroadcastFileOutput {
+            network,
+            broadcast_count: results.len(),
+            results: results.to_vec(),
+        };
+        return print_json(&out);
+    }
+
+    println!(
+        "{} {} verified signed transaction(s) from {} ({})",
+        style.green_bold("Broadcast"),
+        results.len(),
+        file_path.display(),
+        style.network_badge(network),
+    );
+    for (idx, item) in results.iter().enumerate() {
+        let num = idx.saturating_add(1);
+        let idx_str = item.index.map_or_default(|i| format!(" #{i}"));
+        println!("\n  [{num}] {}{idx_str}", style.bold(item.kind.id()));
+        println!(
+            "      {}{}",
+            label_col(style, "Broadcast txid:", 16),
+            style.green_bold(&item.txid.to_string()),
+        );
+        println!(
+            "      {}{}",
+            label_col(style, "Broadcast via:", 16),
+            item.broadcast_via,
+        );
+        if let Some(url) = ui::explorer_tx_url(item.network, &item.txid) {
+            println!(
+                "      {}{}",
+                label_col(style, "Explorer:", 16),
+                style.cyan(&url),
+            );
+        }
+    }
+    Ok(())
 }
 
 fn format_broadcast_review(
@@ -2392,6 +3380,7 @@ fn cmd_save_offline_utxo(
         ));
     }
 
+    let suggested_fee_rates = snapshot_fee_rates(backend.as_ref());
     let offline = OfflineUtxoFile {
         network: network.label().to_owned(),
         kind: kind.id().to_owned(),
@@ -2400,9 +3389,18 @@ fn cmd_save_offline_utxo(
         funding_vout: chosen.vout,
         spent_txo_count,
         history_known: stats.history_known,
+        suggested_fee_rates,
+        exported_at_unix: Some(LocalLedger::unix_now()),
     };
-    offline.write_to(save_path)?;
-    render_saved_offline_utxo(cli.json, save_path, &offline, chosen)
+    let sha256 = offline.write_to_atomic(save_path)?;
+    render_saved_offline_utxo(
+        cli.json,
+        save_path,
+        &sha256,
+        &offline,
+        chosen,
+        cli.stdout_style(),
+    )
 }
 
 fn select_utxo_for_export<'a>(
@@ -2464,12 +3462,15 @@ fn select_utxo_for_export<'a>(
 fn render_saved_offline_utxo(
     as_json: bool,
     save_path: &Path,
+    sha256: &str,
     offline: &OfflineUtxoFile,
     chosen: &ChainUtxo,
+    style: Style,
 ) -> Result<()> {
     if as_json {
         let summary = SavedOfflineUtxoOutput {
             path: save_path.display().to_string(),
+            sha256: sha256.to_owned(),
             network: offline.network.clone(),
             kind: offline.kind.clone(),
             index: offline.index,
@@ -2478,6 +3479,7 @@ fn render_saved_offline_utxo(
             value_sats: chosen.value,
             spent_txo_count: offline.spent_txo_count,
             history_known: offline.history_known,
+            suggested_fee_rates: offline.suggested_fee_rates,
         };
         return print_json(&summary);
     }
@@ -2491,6 +3493,14 @@ fn render_saved_offline_utxo(
         ui::format_sats_btc(chosen.value),
         save_path.display()
     );
+    println!("{} {sha256}", label_col(style, "SHA-256:", 12));
+    if let Some(fees) = offline.suggested_fee_rates {
+        println!(
+            "{} {}",
+            label_col(style, "Fee rates:", 12),
+            format_fee_snapshot(fees)
+        );
+    }
     Ok(())
 }
 
@@ -3044,6 +4054,88 @@ mod tests {
             "-y",
         ]);
         assert!(matches!(bcast_yes, Ok(Cli { command: Some(Command::Broadcast(a)), .. }) if a.yes));
+
+        let bcast_file =
+            Cli::try_parse_from(["pqsb-recover", "broadcast", "--file", "signed.json"]);
+        assert!(matches!(
+            bcast_file,
+            Ok(Cli { command: Some(Command::Broadcast(a)), .. })
+                if a.file.as_deref() == Some(Path::new("signed.json")) && a.kind.is_none()
+        ));
+        assert!(Cli::try_parse_from([
+            "pqsb-recover",
+            "broadcast",
+            "--file",
+            "signed.json",
+            "--kind",
+            "tags-80",
+        ])
+        .is_err());
+
+        let scan_export = Cli::try_parse_from([
+            "pqsb-recover",
+            "scan-watch",
+            "--watch-file",
+            "watch.json",
+            "--export-utxos",
+            "utxos.json",
+        ]);
+        assert!(matches!(
+            scan_export,
+            Ok(Cli { command: Some(Command::ScanWatch(a)), .. })
+                if a.export_utxos.as_deref() == Some(Path::new("utxos.json"))
+        ));
+
+        let spend_out_qr = Cli::try_parse_from([
+            "pqsb-recover",
+            "spend",
+            "--offline-utxo",
+            "utxos.json",
+            "--kind",
+            "tags-80",
+            "--index",
+            "0",
+            "--to",
+            "bc1qexample",
+            "--out",
+            "signed.json",
+            "--qr",
+        ]);
+        assert!(matches!(
+            spend_out_qr,
+            Ok(Cli { command: Some(Command::Spend(a)), .. })
+                if a.out.as_deref() == Some(Path::new("signed.json")) && a.qr
+        ));
+
+        let derive_qr = Cli::try_parse_from([
+            "pqsb-recover",
+            "derive",
+            "--kind",
+            "tags-80",
+            "--index",
+            "0",
+            "--qr",
+        ]);
+        assert!(matches!(derive_qr, Ok(Cli { command: Some(Command::Derive(a)), .. }) if a.qr));
+
+        let recover_offline = Cli::try_parse_from([
+            "pqsb-recover",
+            "recover",
+            "--offline-utxo",
+            "utxos.json",
+            "--out",
+            "signed.json",
+            "--qr",
+        ]);
+        assert!(matches!(
+            recover_offline,
+            Ok(Cli { command: Some(Command::Recover(a)), .. })
+                if a.offline_utxo.as_deref() == Some(Path::new("utxos.json"))
+                    && a.out.as_deref() == Some(Path::new("signed.json"))
+                    && a.qr
+        ));
+        assert!(Cli::try_parse_from(["pqsb-recover", "recover", "--out", "signed.json"]).is_err());
+        assert!(Cli::try_parse_from(["pqsb-recover", "recover", "--qr"]).is_err());
     }
 
     #[test]
