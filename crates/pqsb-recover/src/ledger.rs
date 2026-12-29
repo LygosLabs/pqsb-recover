@@ -458,6 +458,55 @@ impl LocalLedger {
         &self.state.spent
     }
 
+    /// All saved resumable search checkpoints.
+    pub fn all_checkpoints(&self) -> &[SearchCheckpointRecord] {
+        &self.state.checkpoints
+    }
+
+    /// Whether the backing state file exists and has private permissions
+    /// (`mode & 0o077 == 0` on Unix; always `Some(true)` on non-Unix when the
+    /// file exists).
+    ///
+    /// Returns `None` if the ledger is ephemeral or the state file does not yet
+    /// exist on disk.
+    pub fn file_permissions_ok(&self) -> Option<bool> {
+        let path = self.path.as_deref()?;
+        let meta = fs::metadata(path).ok()?;
+        #[cfg(unix)]
+        #[allow(
+            clippy::verbose_bit_mask,
+            reason = "Unix permission mask 0o077 clearly expresses group/other permission bits"
+        )]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            Some(meta.permissions().mode() & 0o077 == 0)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = meta;
+            Some(true)
+        }
+    }
+
+    /// Unix permission bits (`mode & 0o7777`) of the backing state file.
+    ///
+    /// Returns `None` if the ledger is ephemeral, the state file does not yet
+    /// exist, or the platform is non-Unix.
+    pub fn file_mode_octal(&self) -> Option<u32> {
+        let path = self.path.as_deref()?;
+        let meta = fs::metadata(path).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            Some(meta.permissions().mode() & 0o7777)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = meta;
+            None
+        }
+    }
+
     /// Current Unix timestamp in seconds.
     pub fn unix_now() -> u64 {
         SystemTime::now()
@@ -764,4 +813,77 @@ fn warn_if_permissive_mode(path: &Path) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_checkpoint(index: u32) -> SearchCheckpointRecord {
+        SearchCheckpointRecord {
+            network: "regtest".to_owned(),
+            kind: "tags-80".to_owned(),
+            index,
+            script_hash: "00".repeat(32),
+            funding_txid: "11".repeat(32),
+            funding_vout: 0,
+            destination: "bcrt1qexample".to_owned(),
+            change_address: None,
+            amount_sats: 100_000,
+            fee_sats: 1_000,
+            spend_mode: "fresh".to_owned(),
+            search_seed_hex: RedactedSecret::new("22".repeat(32)),
+            checkpoint_hex: "aa".to_owned(),
+            tries: 1_234,
+            updated_at_unix: 1_700_000_000,
+        }
+    }
+
+    #[test]
+    fn ephemeral_ledger_checkpoints_and_permissions() -> Result<()> {
+        let mut ledger = LocalLedger::ephemeral();
+        assert!(ledger.all_checkpoints().is_empty());
+        assert_eq!(ledger.file_permissions_ok(), None);
+        assert_eq!(ledger.file_mode_octal(), None);
+
+        ledger.save_checkpoint(sample_checkpoint(0))?;
+        assert_eq!(ledger.all_checkpoints().len(), 1);
+        assert_eq!(ledger.file_permissions_ok(), None);
+        assert_eq!(ledger.file_mode_octal(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn file_ledger_permissions_and_mode_helpers() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "pqsb-recover-ledger-test-{}-{}",
+            std::process::id(),
+            LocalLedger::unix_now()
+        ));
+        let path = dir.join("state.json");
+
+        let mut ledger = LocalLedger::open(path.clone())?;
+        assert_eq!(ledger.file_permissions_ok(), None);
+        assert_eq!(ledger.file_mode_octal(), None);
+
+        ledger.save_checkpoint(sample_checkpoint(7))?;
+        assert_eq!(ledger.all_checkpoints().len(), 1);
+        assert_eq!(ledger.file_permissions_ok(), Some(true));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            assert_eq!(ledger.file_mode_octal(), Some(0o600));
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+            assert_eq!(ledger.file_permissions_ok(), Some(false));
+            assert_eq!(ledger.file_mode_octal(), Some(0o644));
+        }
+        #[cfg(not(unix))]
+        {
+            assert_eq!(ledger.file_mode_octal(), None);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }

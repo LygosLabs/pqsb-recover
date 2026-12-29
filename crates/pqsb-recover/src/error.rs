@@ -18,6 +18,9 @@ pub enum RecoverError {
     #[error("vault safety check failed: {0}")]
     SafetyCheck(String),
 
+    #[error("one or more doctor checks failed")]
+    DoctorFailed,
+
     #[error("chain backend error: {0}")]
     Chain(String),
 
