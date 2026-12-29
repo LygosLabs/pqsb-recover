@@ -15,12 +15,14 @@ usage() {
     cat >&2 <<'EOF'
 Usage: scripts/sync-lygos-qsb.sh <source-repo-path> [git-ref]
 
-Extracts only:
+Extracts:
   - crates/lygos-qsb/
   - docs/business-logic/quantum-vault-derivation.md -> docs/derivation-v1.md
+  - apps/mobile/modules/pqsb-metal/ios/{LQSBMetal.m,LQSBMetal.h,lqsb_gpu.h}
+    -> crates/pqsb-recover/native/metal/ (when present in the upstream ref)
 
 from <source-repo-path> at [git-ref] (default: HEAD), then verifies the synced
-crate and derivation vectors with Cargo and Python 3.
+crate, Metal ABI version lockstep, and derivation vectors with Cargo and Python 3.
 EOF
 }
 
@@ -60,10 +62,32 @@ cleanup() {
 }
 trap cleanup EXIT
 
+METAL_UPSTREAM_DIR="apps/mobile/modules/pqsb-metal/ios"
+METAL_FILES=(
+    "${METAL_UPSTREAM_DIR}/LQSBMetal.m"
+    "${METAL_UPSTREAM_DIR}/LQSBMetal.h"
+    "${METAL_UPSTREAM_DIR}/lqsb_gpu.h"
+)
+HAS_METAL=1
+for mf in "${METAL_FILES[@]}"; do
+    if ! git -C "$SRC_REPO" cat-file -e "${RESOLVED_SHA}:${mf}" 2>/dev/null; then
+        HAS_METAL=0
+        break
+    fi
+done
+
 echo "==> Extracting crates/lygos-qsb and derivation-v1 spec at ${SHORT_SHA}..."
+ARCHIVE_PATHS=(
+    crates/lygos-qsb
+    docs/business-logic/quantum-vault-derivation.md
+)
+if [[ "$HAS_METAL" -eq 1 ]]; then
+    echo "==> Also extracting macOS Metal native backend (${METAL_UPSTREAM_DIR})..."
+    ARCHIVE_PATHS+=("${METAL_FILES[@]}")
+fi
+
 git -C "$SRC_REPO" archive --format=tar "$RESOLVED_SHA" -- \
-    crates/lygos-qsb \
-    docs/business-logic/quantum-vault-derivation.md \
+    "${ARCHIVE_PATHS[@]}" \
     | tar -xf - -C "$TMP_DIR"
 
 if [[ ! -d "$TMP_DIR/crates/lygos-qsb" || ! -f "$TMP_DIR/docs/business-logic/quantum-vault-derivation.md" ]]; then
@@ -76,9 +100,35 @@ rm -rf "$REPO_ROOT/crates/lygos-qsb"
 mv "$TMP_DIR/crates/lygos-qsb" "$REPO_ROOT/crates/lygos-qsb"
 cp "$TMP_DIR/docs/business-logic/quantum-vault-derivation.md" "$REPO_ROOT/docs/derivation-v1.md"
 
+if [[ "$HAS_METAL" -eq 1 ]]; then
+    mkdir -p "$REPO_ROOT/crates/pqsb-recover/native/metal"
+    cp "$TMP_DIR/${METAL_UPSTREAM_DIR}/LQSBMetal.m" "$REPO_ROOT/crates/pqsb-recover/native/metal/LQSBMetal.m"
+    cp "$TMP_DIR/${METAL_UPSTREAM_DIR}/LQSBMetal.h" "$REPO_ROOT/crates/pqsb-recover/native/metal/LQSBMetal.h"
+    cp "$TMP_DIR/${METAL_UPSTREAM_DIR}/lqsb_gpu.h" "$REPO_ROOT/crates/pqsb-recover/native/metal/lqsb_gpu.h"
+elif [[ -d "$REPO_ROOT/crates/pqsb-recover/native/metal" ]]; then
+    echo "error: upstream ref ${SHORT_SHA} is missing ${METAL_UPSTREAM_DIR}/* while local native/metal exists; check upstream layout before syncing" >&2
+    exit 1
+fi
+
+if [[ -f "$REPO_ROOT/crates/pqsb-recover/native/metal/LQSBMetal.m" ]]; then
+    RUST_TABLE_VER="$(awk '/^pub const TABLE_VERSION: u32 = [0-9]+;$/ { sub(/.*= /, ""); sub(/;/, ""); print; exit }' "$REPO_ROOT/crates/lygos-qsb/src/gpu.rs")"
+    METAL_ABI_VER="$(awk '/^#define LQSB_KERNEL_ABI_VERSION [0-9]+u$/ { gsub(/u$/, "", $3); print $3; exit }' "$REPO_ROOT/crates/pqsb-recover/native/metal/LQSBMetal.m")"
+    if [[ -z "$RUST_TABLE_VER" || -z "$METAL_ABI_VER" || "$RUST_TABLE_VER" != "$METAL_ABI_VER" ]]; then
+        echo "error: Metal kernel ABI mismatch: lygos-qsb TABLE_VERSION=${RUST_TABLE_VER:-?} vs LQSBMetal.m LQSB_KERNEL_ABI_VERSION=${METAL_ABI_VER:-?}" >&2
+        exit 1
+    fi
+    RUST_HOST_ABI="$(awk '/^pub const HOST_ABI_VERSION: u32 = [0-9]+;$/ { sub(/.*= /, ""); sub(/;/, ""); print; exit }' "$REPO_ROOT/crates/lygos-qsb/src/gpu/ffi.rs")"
+    METAL_HOST_ABI="$(awk '/^#define LQSB_HOST_ABI_VERSION [0-9]+u$/ { gsub(/u$/, "", $3); print $3; exit }' "$REPO_ROOT/crates/pqsb-recover/native/metal/lqsb_gpu.h")"
+    if [[ -z "$RUST_HOST_ABI" || -z "$METAL_HOST_ABI" || "$RUST_HOST_ABI" != "$METAL_HOST_ABI" ]]; then
+        echo "error: Metal host ABI mismatch: lygos-qsb HOST_ABI_VERSION=${RUST_HOST_ABI:-?} vs lqsb_gpu.h LQSB_HOST_ABI_VERSION=${METAL_HOST_ABI:-?}" >&2
+        exit 1
+    fi
+    echo "Verified Metal ABI lockstep: TABLE_VERSION=${RUST_TABLE_VER}, HOST_ABI_VERSION=${RUST_HOST_ABI}"
+fi
+
 echo ""
 echo "==> Checking git diff --stat..."
-DIFF_STAT="$(git -C "$REPO_ROOT" diff --stat -- crates/lygos-qsb docs/derivation-v1.md || true)"
+DIFF_STAT="$(git -C "$REPO_ROOT" diff --stat -- crates/lygos-qsb docs/derivation-v1.md crates/pqsb-recover/native/metal || true)"
 if [[ -n "$DIFF_STAT" ]]; then
     echo "$DIFF_STAT"
 else
@@ -227,6 +277,9 @@ echo "Sync summary"
 echo "  Source ref : ${GIT_REF} (${RESOLVED_SHA})"
 echo "  Synced     : crates/lygos-qsb/"
 echo "               docs/derivation-v1.md"
+if [[ "$HAS_METAL" -eq 1 ]]; then
+    echo "               crates/pqsb-recover/native/metal/"
+fi
 echo "  Checks     : cargo test -p lygos-qsb --test vectors [PASS]"
 echo "               python3 derivation vector verification [PASS]"
 echo ""

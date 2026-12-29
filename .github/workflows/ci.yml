@@ -55,6 +55,47 @@ jobs:
       - name: Run pqsb-recover test-lengths suite
         run: cargo test -p pqsb-recover --features test-lengths
 
+  macos:
+    name: macOS Metal Build, Clippy & Tests
+    runs-on: macos-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy (production targets, macOS Metal)
+        run: cargo clippy --workspace --lib --bins -- -D warnings
+
+      - name: Run Clippy (tests, examples, benches, macOS Metal)
+        run: >-
+          cargo clippy --workspace --tests --benches --examples --
+          -D warnings
+          -A unknown_lints
+          -A clippy::unwrap_used
+          -A clippy::expect_used
+          -A clippy::panic
+          -A clippy::indexing_slicing
+          -A clippy::too_many_lines
+          -A clippy::assert_is_empty
+
+      - name: Run pqsb-recover unit tests (macOS Metal)
+        run: cargo test -p pqsb-recover --lib
+
+      - name: Run pqsb-recover E2E tests (macOS Metal)
+        run: cargo test -p pqsb-recover --test recovery_e2e
+
+      - name: Build release binary (ThinLTO + Metal linkage check)
+        run: cargo build --release --locked --bin pqsb-recover
+
   vectors-python:
     name: Python Reference Vector Check
     runs-on: ubuntu-latest

@@ -21,6 +21,7 @@ use crate::cli::{
     render_review_card_for_spend, render_scan_report_styled, Cli, RecoverArgs,
 };
 use crate::error::{RecoverError, Result};
+use crate::gpu::{self, GpuSession, GpuStatus};
 use crate::ledger::LocalLedger;
 use crate::scan::{
     scan_vaults_with_progress, DiscoveredVault, ScanOptions, ScanReport, VaultStatus,
@@ -48,6 +49,7 @@ struct WizardSession<'a> {
     backend: &'a dyn ChainBackend,
     ledger: &'a mut LocalLedger,
     seed: &'a SeedMaterial,
+    gpu_session: &'a GpuSession,
     stderr_style: Style,
     stdout_style: Style,
     control: &'a Control,
@@ -87,8 +89,9 @@ pub fn run_wizard(
 
     let stderr_style = cli.stderr_style();
     let stdout_style = cli.stdout_style();
+    let gpu_session = gpu::init_gpu(cli.no_gpu);
 
-    print_wizard_banner(stderr_style);
+    print_wizard_banner(stderr_style, gpu_session.status());
 
     let network = match cli.network {
         Some(explicit) => Network::from(explicit),
@@ -135,6 +138,7 @@ pub fn run_wizard(
         backend: backend.as_ref(),
         ledger: &mut ledger,
         seed: &seed,
+        gpu_session: &gpu_session,
         stderr_style,
         stdout_style,
         control,
@@ -144,10 +148,16 @@ pub fn run_wizard(
     run_recovery_loop(&mut session, &mut remaining)
 }
 
-fn print_wizard_banner(style: Style) {
+fn print_wizard_banner(style: Style, gpu_status: &GpuStatus) {
     let version = env!("CARGO_PKG_VERSION");
     let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
     let sha_accel = ui::cpu_sha256_acceleration();
+    let gpu_suffix = match gpu_status {
+        GpuStatus::Active { .. } | GpuStatus::DisabledByFlag | GpuStatus::Unavailable { .. } => {
+            format!(" | GPU: {}", gpu_status.label())
+        }
+        GpuStatus::UnsupportedPlatform => String::new(),
+    };
 
     eprintln!(
         "{}",
@@ -157,7 +167,9 @@ fn print_wizard_banner(style: Style) {
     );
     eprintln!(
         "{}",
-        style.dim(&format!("CPU: {cores} core(s) | SHA-256: {sha_accel}"))
+        style.dim(&format!(
+            "CPU: {cores} core(s) | SHA-256: {sha_accel}{gpu_suffix}"
+        ))
     );
     eprintln!(
         "{} {}\n",
@@ -766,6 +778,7 @@ fn collect_wizard_spend_request(
         mode: spend_mode,
         vout_filter: vault.utxos.first().map(|u| (u.txid, u.vout)),
         threads: session.args.threads,
+        no_gpu: session.cli.no_gpu,
         dry_run,
         allow_burned_override: false,
         allow_multi_utxo_override: false,
@@ -790,7 +803,8 @@ fn confirm_and_execute_wizard_spend(
     let threads = prepared.review().threads;
     let resumed_tries = prepared.resume_done();
 
-    let card = render_review_card_for_spend(prepared.review(), style);
+    let gpu_summary = session.gpu_session.active_summary();
+    let card = render_review_card_for_spend(prepared.review(), gpu_summary.as_deref(), style);
     eprintln!("\n{card}\n");
 
     let confirm_prompt = if dry_run {
@@ -814,6 +828,7 @@ fn confirm_and_execute_wizard_spend(
         index: vault.index,
         mode: spend_mode,
         threads,
+        gpu_active: session.gpu_session.is_active(),
         resumed_tries,
         done_before: session.control.done(),
         search_active: Some(session.search_active),

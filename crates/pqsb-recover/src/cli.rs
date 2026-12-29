@@ -33,6 +33,7 @@ use crate::chain::{
     SlipstreamRelay,
 };
 use crate::error::{RecoverError, Result};
+use crate::gpu::{self, GpuStatus};
 use crate::ledger::{LocalLedger, SearchCheckpointRecord, SpentVaultRecord};
 use crate::scan::{
     scan_vaults_with_progress, scan_watch_bundle_with_progress, ScanOptions, ScanReport,
@@ -237,6 +238,10 @@ pub struct Cli {
     /// Suppress non-essential stderr progress indicators and next-step hints.
     #[arg(short = 'q', long, global = true)]
     pub quiet: bool,
+
+    /// Disable GPU acceleration and force CPU-only signing.
+    #[arg(long, global = true)]
+    pub no_gpu: bool,
 
     /// Network request timeout in seconds.
     #[arg(long, global = true, default_value_t = 30, value_name = "SECS")]
@@ -953,7 +958,11 @@ pub(crate) fn format_seed_loaded_line(seed: &SeedMaterial, style: Style) -> Stri
     )
 }
 
-pub(crate) fn render_review_card_for_spend(review: &SpendReview, style: Style) -> String {
+pub(crate) fn render_review_card_for_spend(
+    review: &SpendReview,
+    gpu_engine: Option<&str>,
+    style: Style,
+) -> String {
     let funding_outpoint = format!("{}:{}", review.funding_txid, review.funding_vout);
     let vault_target = review
         .address
@@ -980,6 +989,7 @@ pub(crate) fn render_review_card_for_spend(review: &SpendReview, style: Style) -
         effective_sat_vb: review.effective_sat_vb,
         spend_mode: review.spend_mode,
         threads: review.threads,
+        gpu_engine,
         resuming_tries: review.resuming_tries,
         broadcast_target,
         dry_run: review.dry_run,
@@ -1359,6 +1369,7 @@ fn cmd_doctor(cli: &Cli, args: &DoctorArgs) -> Result<()> {
     let network = cli.effective_network();
     let checks = vec![
         check_runtime(),
+        check_gpu(cli),
         check_lean_certificates(network),
         check_ledger(cli),
         check_chain_backend(cli, network, args.offline),
@@ -1396,6 +1407,38 @@ fn check_runtime() -> DoctorCheck {
         detail: format!(
             "pqsb-recover v{version} | {os}/{arch} | CPU: {cores} logical core(s) | SHA-256: {sha_accel}"
         ),
+    }
+}
+
+fn check_gpu(cli: &Cli) -> DoctorCheck {
+    match gpu::probe_gpu(cli.no_gpu) {
+        GpuStatus::Active { backend, device } => DoctorCheck {
+            name: "gpu",
+            status: CheckStatus::Pass,
+            detail: format!(
+                "{device} ({backend}, ABI v{} verified)",
+                lygos_qsb::gpu::TABLE_VERSION
+            ),
+        },
+        GpuStatus::DisabledByFlag => DoctorCheck {
+            name: "gpu",
+            status: CheckStatus::Pass,
+            detail: "disabled (--no-gpu, CPU-only mode)".to_owned(),
+        },
+        GpuStatus::Unavailable { reason } => DoctorCheck {
+            name: "gpu",
+            status: CheckStatus::Warn,
+            detail: format!("Metal unavailable ({reason}); falling back to CPU"),
+        },
+        GpuStatus::UnsupportedPlatform => DoctorCheck {
+            name: "gpu",
+            status: CheckStatus::Pass,
+            detail: format!(
+                "CPU-only on {}/{} (Metal GPU supported on macOS)",
+                env::consts::OS,
+                env::consts::ARCH
+            ),
+        },
     }
 }
 
@@ -1609,6 +1652,7 @@ fn render_doctor_report(report: &DoctorReport, style: Style) {
 }
 
 fn build_spend_request(
+    cli: &Cli,
     args: &SpendArgs,
     network: Network,
     destination: String,
@@ -1631,6 +1675,7 @@ fn build_spend_request(
         mode,
         vout_filter,
         threads: args.threads,
+        no_gpu: cli.no_gpu,
         dry_run,
         allow_burned_override: args.allow_burned,
         allow_multi_utxo_override: args.allow_multi_utxo,
@@ -1646,12 +1691,13 @@ fn confirm_spend_if_interactive(
     args: &SpendArgs,
     network: Network,
     review: &SpendReview,
+    gpu_engine: Option<&str>,
     stderr_style: Style,
 ) -> Result<bool> {
     if !ui::is_interactive_tty() || args.yes || cli.json || cli.seed_stdin {
         return Ok(true);
     }
-    let card = render_review_card_for_spend(review, stderr_style);
+    let card = render_review_card_for_spend(review, gpu_engine, stderr_style);
     eprintln!("\n{card}\n");
     let confirm_prompt = if review.dry_run {
         "Grind and sign PQSB spend (offline/dry-run, no broadcast)?"
@@ -1661,6 +1707,51 @@ fn confirm_spend_if_interactive(
         "Grind and broadcast ONE-TIME PQSB spend? [y/N]: "
     };
     ui::confirm_default_no(confirm_prompt, stderr_style)
+}
+
+struct SpendTransports {
+    backend: Option<Box<dyn ChainBackend>>,
+    relay: Option<SlipstreamRelay>,
+}
+
+fn build_spend_transports(
+    cli: &Cli,
+    args: &SpendArgs,
+    network: Network,
+    kind: LockKind,
+    is_offline: bool,
+    dry_run: bool,
+) -> Result<SpendTransports> {
+    if is_offline {
+        return Ok(SpendTransports {
+            backend: None,
+            relay: None,
+        });
+    }
+    Ok(SpendTransports {
+        backend: Some(cli.build_backend(network)?),
+        relay: build_relay_if_needed(
+            cli,
+            args.slipstream_url.as_deref(),
+            args.slipstream_api_key_env.as_deref(),
+            network,
+            kind,
+            dry_run,
+        )?,
+    })
+}
+
+fn init_spend_gpu_session(cli: &Cli, stderr_style: Style) -> gpu::GpuSession {
+    let session = gpu::init_gpu(cli.no_gpu);
+    if !cli.json && !cli.quiet {
+        if let GpuStatus::Unavailable { reason } = session.status() {
+            eprintln!(
+                "{} Metal GPU unavailable ({reason}); falling back to CPU-only signing.",
+                stderr_style.yellow("Note:")
+            );
+        }
+    }
+    session
 }
 
 fn cmd_spend(
@@ -1693,22 +1784,8 @@ fn cmd_spend(
 
     let is_offline = offline_utxo.is_some();
     let dry_run = args.dry_run || is_offline;
-
-    let (backend, relay) = if is_offline {
-        (None, None)
-    } else {
-        (
-            Some(cli.build_backend(network)?),
-            build_relay_if_needed(
-                cli,
-                args.slipstream_url.as_deref(),
-                args.slipstream_api_key_env.as_deref(),
-                network,
-                kind,
-                dry_run,
-            )?,
-        )
-    };
+    let SpendTransports { backend, relay } =
+        build_spend_transports(cli, args, network, kind, is_offline, dry_run)?;
 
     let mut ledger = cli.open_ledger()?;
     let seed = SeedMaterial::load(&cli.seed_source(), true, cli.no_passphrase)?;
@@ -1717,7 +1794,15 @@ fn cmd_spend(
         eprintln!("{}", format_seed_loaded_line(&seed, stderr_style));
     }
 
-    let req = build_spend_request(args, network, destination, mode, vout_filter, offline_utxo);
+    let req = build_spend_request(
+        cli,
+        args,
+        network,
+        destination,
+        mode,
+        vout_filter,
+        offline_utxo,
+    );
     let prepared = prepare_spend(
         seed.slip21_key(),
         &req,
@@ -1726,8 +1811,19 @@ fn cmd_spend(
         &mut ledger,
     )?;
 
-    if !confirm_spend_if_interactive(cli, args, network, prepared.review(), stderr_style)? {
+    let gpu_session = init_spend_gpu_session(cli, stderr_style);
+    let gpu_summary = gpu_session.active_summary();
+
+    if !confirm_spend_if_interactive(
+        cli,
+        args,
+        network,
+        prepared.review(),
+        gpu_summary.as_deref(),
+        stderr_style,
+    )? {
         drop(prepared);
+        drop(gpu_session);
         return Err(RecoverError::Cancelled);
     }
 
@@ -1739,6 +1835,7 @@ fn cmd_spend(
         kind,
         args.index,
         mode,
+        gpu_summary.as_deref(),
     );
 
     let progress_cfg = GrindProgressConfig {
@@ -1748,6 +1845,7 @@ fn cmd_spend(
         index: args.index,
         mode,
         threads: prepared.review().threads,
+        gpu_active: gpu_session.is_active(),
         resumed_tries: prepared.resume_done(),
         done_before: control.done(),
         search_active: Some(search_active),
@@ -1763,6 +1861,7 @@ fn cmd_spend(
             Some(search_active),
         )
     })?;
+    drop(gpu_session);
 
     if cli.json {
         print_json(&result)?;
@@ -2147,6 +2246,10 @@ fn render_broadcast_output(out: &BroadcastOutput, as_json: bool, style: Style) -
     Ok(())
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "status announcement formats the spend target, mode, and optional GPU engine"
+)]
 fn announce_spend_start(
     cli: &Cli,
     is_offline: bool,
@@ -2155,6 +2258,7 @@ fn announce_spend_start(
     kind: LockKind,
     index: u32,
     mode: SpendMode,
+    gpu_engine: Option<&str>,
 ) {
     if cli.json || cli.quiet {
         return;
@@ -2165,8 +2269,9 @@ fn announce_spend_start(
         );
     }
     if !io::stderr().is_terminal() {
+        let engine_suffix = gpu_engine.map_or_default(|gpu| format!(", engine=CPU + {gpu}"));
         eprintln!(
-            "Searching for valid PQSB spend ({}/{}/{index}, mode={mode})... Press Ctrl-C to stop and save a resumable checkpoint.",
+            "Searching for valid PQSB spend ({}/{}/{index}, mode={mode}{engine_suffix})... Press Ctrl-C to stop and save a resumable checkpoint.",
             network.label(),
             kind.id(),
         );
@@ -2895,10 +3000,16 @@ mod tests {
             })
         ));
 
-        let doctor_offline = Cli::try_parse_from(["pqsb-recover", "doctor", "--offline"]);
-        assert!(
-            matches!(doctor_offline, Ok(Cli { command: Some(Command::Doctor(a)), .. }) if a.offline)
-        );
+        let doctor_offline =
+            Cli::try_parse_from(["pqsb-recover", "doctor", "--offline", "--no-gpu"]);
+        assert!(matches!(
+            doctor_offline,
+            Ok(Cli {
+                no_gpu: true,
+                command: Some(Command::Doctor(a)),
+                ..
+            }) if a.offline
+        ));
 
         let spend_yes = Cli::try_parse_from([
             "pqsb-recover",

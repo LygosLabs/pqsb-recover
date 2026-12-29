@@ -246,7 +246,7 @@ fn format_compact_duration(secs: u64) -> String {
     if hours == 0 {
         format!("{mins:02}:{rem_secs:02}")
     } else {
-        format!("{hours}h{mins:02}m{rem_secs:02}s")
+        format!("{hours}h{mins:02}m")
     }
 }
 
@@ -338,6 +338,7 @@ pub struct ReviewCardData<'a> {
     pub effective_sat_vb: u64,
     pub spend_mode: SpendMode,
     pub threads: usize,
+    pub gpu_engine: Option<&'a str>,
     pub resuming_tries: Option<u64>,
     pub broadcast_target: &'a str,
     pub dry_run: bool,
@@ -446,16 +447,21 @@ fn push_review_vault_and_outputs(rows: &mut Vec<CardRow>, data: &ReviewCardData<
 }
 
 fn push_review_execution(rows: &mut Vec<CardRow>, data: &ReviewCardData<'_>, style: Style) {
-    let threads_desc = if data.threads == 0 {
-        "auto (all CPU cores)".to_owned()
-    } else {
-        format!("{} thread(s)", data.threads)
+    let cpu_desc = match data.threads {
+        0 => "CPU (auto cores)".to_owned(),
+        1 => "CPU (1 thread)".to_owned(),
+        n => format!("CPU ({n} threads)"),
+    };
+    let engine_desc = match data.gpu_engine {
+        Some(gpu) => format!("{cpu_desc} + {}", style.cyan_bold(gpu)),
+        None => cpu_desc,
     };
     rows.push(CardRow::Line(format!(
-        "{:<14}{} ({threads_desc})",
+        "{:<14}{}",
         "Spend mode:",
         style.bold(data.spend_mode.id())
     )));
+    rows.push(CardRow::Line(format!("{:<14}{engine_desc}", "Engine:")));
 
     if let Some(tries) = data.resuming_tries {
         rows.push(CardRow::Line(format!(
@@ -836,6 +842,7 @@ pub struct GrindProgressConfig<'a> {
     pub index: u32,
     pub mode: SpendMode,
     pub threads: usize,
+    pub gpu_active: bool,
     pub resumed_tries: u64,
     pub done_before: u64,
     pub search_active: Option<&'a AtomicBool>,
@@ -989,13 +996,22 @@ fn format_grind_progress_line(
         }
     };
 
+    let mode_tag = if cfg.gpu_active && cfg.mode == SpendMode::FreshAligned {
+        "aligned"
+    } else {
+        cfg.mode.id()
+    };
+    let engine_tag = if cfg.gpu_active {
+        format!("{effective_threads}T+G")
+    } else {
+        format!("{effective_threads}T")
+    };
+
     format!(
-        "{} {} #{} ({},{}T) {} {} {}/s {} {}",
+        "{} {} #{} ({mode_tag},{engine_tag}) {} {} {}/s {} {}",
         cfg.style.cyan_bold(glyph),
         cfg.style.bold(cfg.kind.id()),
         cfg.index,
-        cfg.mode.id(),
-        effective_threads,
         format_compact_duration(elapsed.as_secs()),
         cfg.style.white_bold(&format_compact_count(total_tries)),
         format_compact_count(tries_per_sec),
@@ -1166,6 +1182,7 @@ mod tests {
             effective_sat_vb: 10,
             spend_mode: SpendMode::Fresh,
             threads: 16,
+            gpu_engine: None,
             resuming_tries: Some(12_500_000),
             broadcast_target: "esplora (https://mempool.space/api)",
             dry_run: false,
@@ -1182,6 +1199,7 @@ mod tests {
         assert!(unicode_card.contains("0.24985000 BTC (24,985,000 sats)"));
         assert!(unicode_card.contains("0.00015000 BTC (15,000 sats)"));
         assert!(unicode_card.contains("0.06% of input"));
+        assert!(unicode_card.contains("Engine:       CPU (16 threads)"));
         assert!(unicode_card.contains("12.5M tries"));
         assert!(unicode_card.contains("ONE-TIME PQSB VAULT"));
         assert!(unicode_card.contains("WARNING: High fee override active."));
@@ -1192,6 +1210,17 @@ mod tests {
             .map_or_default(visible_char_count);
         for line in unicode_card.lines() {
             assert_eq!(visible_char_count(line), expected_width);
+        }
+
+        let gpu_data = ReviewCardData {
+            gpu_engine: Some("Metal (Apple M4 Pro)"),
+            ..data
+        };
+        let gpu_card = format_review_card(&gpu_data, plain, true);
+        assert!(gpu_card.contains("Engine:       CPU (16 threads) + Metal (Apple M4 Pro)"));
+        let gpu_width = gpu_card.lines().next().map_or_default(visible_char_count);
+        for line in gpu_card.lines() {
+            assert_eq!(visible_char_count(line), gpu_width);
         }
 
         let ascii_card = format_review_card(&data, Style { enabled: true }, false);
@@ -1233,6 +1262,7 @@ mod tests {
             index: 0,
             mode: SpendMode::Fresh,
             threads: 16,
+            gpu_active: false,
             resumed_tries: 0,
             done_before: 0,
             search_active: None,
@@ -1252,6 +1282,25 @@ mod tests {
         );
         assert!(visible_char_count(&line) <= 78);
 
+        let gpu_cfg = GrindProgressConfig {
+            gpu_active: true,
+            ..cfg
+        };
+        let gpu_line = format_grind_progress_line(
+            gpu_cfg,
+            16,
+            0,
+            Duration::from_secs(8),
+            124_600_000,
+            124_600_000,
+            expected_mean_tries(LockKind::Tags80, SpendMode::Fresh),
+        );
+        assert_eq!(
+            gpu_line,
+            "⠋ tags-80 #0 (fresh,16T+G) 00:08 124.6M 15.5M/s ~5% ^C:save"
+        );
+        assert!(visible_char_count(&gpu_line) <= 78);
+
         let over_avg = format_grind_progress_line(
             cfg,
             16,
@@ -1269,32 +1318,39 @@ mod tests {
     fn grind_and_scan_progress_lines_stay_within_78_columns() {
         for mode in [SpendMode::TwoLevel, SpendMode::FreshAligned] {
             for styled in [false, true] {
-                let cfg = GrindProgressConfig {
-                    enabled: true,
-                    style: Style { enabled: styled },
-                    kind: LockKind::Mpins80Dev,
-                    index: 0,
-                    mode,
-                    threads: 128,
-                    resumed_tries: 0,
-                    done_before: 0,
-                    search_active: None,
-                };
-                for secs in [59 * 60 + 59, 99 * 60 + 59] {
-                    let line = format_grind_progress_line(
-                        cfg,
-                        128,
-                        0,
-                        Duration::from_secs(secs),
-                        999_900_000,
-                        3_000_000_000,
-                        expected_mean_tries(LockKind::Mpins80Dev, mode),
-                    );
-                    let width = visible_char_count(&line);
-                    assert!(
-                        width <= 78,
-                        "grind line exceeded 78 visible cols ({width}): {line}"
-                    );
+                for gpu_active in [false, true] {
+                    let cfg = GrindProgressConfig {
+                        enabled: true,
+                        style: Style { enabled: styled },
+                        kind: LockKind::Mpins80Dev,
+                        index: 99,
+                        mode,
+                        threads: 128,
+                        gpu_active,
+                        resumed_tries: 0,
+                        done_before: 0,
+                        search_active: None,
+                    };
+                    for (secs, tries, rate_tries) in [
+                        (59 * 60 + 59, 3_000_000_000, 999_900_000),
+                        (10 * 3600, 999_900_000, 999_900_000),
+                        (5, 999_900_000, 999_500_000),
+                    ] {
+                        let line = format_grind_progress_line(
+                            cfg,
+                            128,
+                            0,
+                            Duration::from_secs(secs),
+                            rate_tries,
+                            tries,
+                            expected_mean_tries(LockKind::Mpins80Dev, mode),
+                        );
+                        let width = visible_char_count(&line);
+                        assert!(
+                            width <= 78,
+                            "grind line exceeded 78 visible cols ({width}): {line}"
+                        );
+                    }
                 }
             }
         }

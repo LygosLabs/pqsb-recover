@@ -1,4 +1,4 @@
-//! Independent PQSB vault derivation, CPU spend grinding, consensus/policy verification,
+//! Independent PQSB vault derivation, CPU/GPU spend grinding, consensus/policy verification,
 //! atomic local burn tracking, and broadcast.
 
 #![allow(
@@ -70,6 +70,7 @@ pub struct SpendRequest {
     pub mode: SpendMode,
     pub vout_filter: Option<(Txid, u32)>,
     pub threads: usize,
+    pub no_gpu: bool,
     pub dry_run: bool,
     pub allow_burned_override: bool,
     pub allow_multi_utxo_override: bool,
@@ -1332,16 +1333,23 @@ fn execute_search_and_assemble(
     if req.threads > 0 {
         search_opts.threads = req.threads;
     }
+    search_opts.check()?;
+    let engine: Box<dyn search::Engine> = if req.no_gpu {
+        Box::new(search::Cpu(search_opts))
+    } else {
+        lygos_qsb::gpu::engine(search_opts)
+    };
 
     match lock {
         VaultLock::Pins(pins_lock) => {
-            match search::pins(
+            match search::pins_on(
+                engine.as_ref(),
                 pins_lock,
                 tpl,
                 search_seed,
                 resume_cp,
                 control,
-                &search_opts,
+                search_opts.max_nonces,
             )? {
                 Outcome::Found(found) => {
                     let signed_tx =
@@ -1360,13 +1368,14 @@ fn execute_search_and_assemble(
             }
         }
         VaultLock::Legacy(legacy_lock) => {
-            match search::legacy(
+            match search::legacy_on(
+                engine.as_ref(),
                 legacy_lock,
                 tpl,
                 search_seed,
                 resume_cp,
                 control,
-                &search_opts,
+                search_opts.max_nonces,
             )? {
                 Outcome::Found(found) => {
                     let signed_tx = legacy_lock.assemble(&found.tx, funding, &found.choice)?;

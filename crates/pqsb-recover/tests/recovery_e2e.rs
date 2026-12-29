@@ -414,6 +414,7 @@ fn base_spend_request(
         mode,
         vout_filter: None,
         threads: 0,
+        no_gpu: false,
         dry_run: false,
         allow_burned_override: false,
         allow_multi_utxo_override: false,
@@ -3017,6 +3018,17 @@ fn cli_doctor_offline_live_esplora_and_network_mismatch() {
             .unwrap_or_else(|| panic!("missing doctor check '{name}' in {report}"))
     };
 
+    let gpu_check = find_check(&offline_json, "gpu");
+    let gpu_status = gpu_check["status"].as_str().expect("gpu check status");
+    assert!(
+        matches!(gpu_status, "pass" | "warn"),
+        "expected gpu check status pass or warn, got: {gpu_check}"
+    );
+    assert!(
+        gpu_check["detail"].as_str().is_some_and(|d| !d.is_empty()),
+        "expected non-empty gpu detail, got: {gpu_check}"
+    );
+
     let lean_check = find_check(&offline_json, "lean_certificates");
     assert_eq!(lean_check["status"], "pass");
     assert!(lean_check["detail"]
@@ -3028,6 +3040,37 @@ fn cli_doctor_offline_live_esplora_and_network_mismatch() {
     assert!(offline_chain["detail"]
         .as_str()
         .is_some_and(|d| d.contains("skipped (--offline)")));
+
+    // 1b. Offline doctor with --no-gpu: explicitly reports disabled (--no-gpu) and passes.
+    let no_gpu_out = run_cli(
+        &[
+            "--network",
+            "mainnet",
+            "--no-state",
+            "--json",
+            "doctor",
+            "--offline",
+            "--no-gpu",
+        ],
+        None,
+        &[],
+    );
+    assert!(
+        no_gpu_out.status.success(),
+        "doctor --offline --no-gpu failed: stderr={}",
+        String::from_utf8_lossy(&no_gpu_out.stderr)
+    );
+    let no_gpu_json: Value =
+        serde_json::from_slice(&no_gpu_out.stdout).expect("parse --no-gpu doctor JSON");
+    assert_eq!(no_gpu_json["ok"], true);
+    let no_gpu_check = find_check(&no_gpu_json, "gpu");
+    assert_eq!(no_gpu_check["status"], "pass");
+    assert!(
+        no_gpu_check["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("disabled (--no-gpu")),
+        "expected disabled (--no-gpu) in gpu detail, got: {no_gpu_check}"
+    );
 
     // 2. Live doctor against local MockEsploraServer (regtest): exits 0 and reports live fee rates.
     let esplora = MockEsploraServer::start(GENESIS_REGTEST);
