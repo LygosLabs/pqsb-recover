@@ -12,4 +12,6 @@ pub mod ledger;
 pub mod scan;
 pub mod seed;
 pub mod spend;
+pub mod ui;
 pub mod watch;
+pub mod wizard;

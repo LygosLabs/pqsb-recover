@@ -1,8 +1,9 @@
 //! Command-line interface for `pqsb-recover`.
 //!
-//! Wires subcommands for multi-kind vault scanning, watch-only air-gapped export
-//! and scanning, deterministic vault derivation, offline/online PQSB spend
-//! grinding and broadcast, and independent pure-Rust consensus verification.
+//! Wires subcommands for guided interactive recovery, multi-kind vault scanning,
+//! watch-only air-gapped export and scanning, deterministic vault derivation,
+//! local ledger inspection, environment self-diagnostics, offline/online PQSB
+//! spend grinding and broadcast, and independent pure-Rust consensus verification.
 
 #![allow(
     clippy::module_name_repetitions,
@@ -11,14 +12,15 @@
 
 use std::env;
 use std::fs;
+use std::io::{self, IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use bitcoin::hashes::{sha256, Hash as _};
-use bitcoin::{Script, Transaction, Txid};
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use bitcoin::{Address, Script, Transaction, Txid};
+use clap::{Args, CommandFactory as _, Parser, Subcommand, ValueEnum};
 use lygos_qsb::kind::{Family, LockKind, VaultLock};
 use lygos_qsb::search::Control;
 use lygos_qsb::spend::{Funding, SpendMode};
@@ -31,23 +33,134 @@ use crate::chain::{
     SlipstreamRelay,
 };
 use crate::error::{RecoverError, Result};
-use crate::ledger::{LocalLedger, SpentVaultRecord};
-use crate::scan::{scan_vaults, scan_watch_bundle, ScanOptions, ScanReport, VaultStatus};
+use crate::ledger::{LocalLedger, SearchCheckpointRecord, SpentVaultRecord};
+use crate::scan::{
+    scan_vaults_with_progress, scan_watch_bundle_with_progress, ScanOptions, ScanReport,
+    VaultStatus,
+};
 use crate::seed::{SeedMaterial, SeedSource};
 use crate::spend::{
-    derive_vault_info, spend_vault_tracked, verify_signed_tx, DerivedVaultInfo, SpendRequest,
-    SpendResult, VerifiedTxReport,
+    derive_vault_info, execute_prepared_spend, prepare_spend, verify_signed_tx, DerivedVaultInfo,
+    SpendRequest, SpendResult, SpendReview, VerifiedTxReport,
 };
+use crate::ui::{self, ColorChoice, GrindProgressConfig, ReviewCardData, ScanSpinner, Style};
 use crate::watch::{build_watch_bundle, lock_public_fields, OfflineUtxoFile, WatchBundle};
+use crate::wizard;
 
-const DEFAULT_KINDS_CSV: &str = "tags-80,pins-80,mpins-80-dev,legacy-124";
+pub(crate) const DEFAULT_KINDS_CSV: &str = "tags-80,pins-80,mpins-80-dev,legacy-124";
+
+const CLI_AFTER_HELP: &str = "\
+EXAMPLES:
+  # Launch the guided interactive recovery wizard in a terminal:
+  pqsb-recover
+
+  # Run offline diagnostics on an air-gapped machine:
+  pqsb-recover doctor --offline
+
+  # Scan mainnet vaults across all lock kinds:
+  pqsb-recover scan
+
+  # Inspect local burn ledger, unbroadcast spends, and paused checkpoints:
+  pqsb-recover status
+
+  # Sweep a discovered SegWit vault to your destination address:
+  pqsb-recover spend --kind tags-80 --index 0 --to <YOUR_BITCOIN_ADDRESS>";
+
+const RECOVER_AFTER_HELP: &str = "\
+EXAMPLES:
+  # Guided recovery on mainnet (or choose network interactively):
+  pqsb-recover recover
+
+  # Guided recovery on testnet4 in dry-run mode:
+  pqsb-recover --network testnet4 recover --dry-run
+
+  # Guided recovery scanning deeper with custom gap limit:
+  pqsb-recover recover --gap-limit 40 --threads 8";
+
+const SCAN_AFTER_HELP: &str = "\
+EXAMPLES:
+  # Scan default lock kinds on mainnet with gap-limit 20:
+  pqsb-recover scan
+
+  # Scan only tags-80 vaults on testnet4 and emit JSON:
+  pqsb-recover --network testnet4 --json scan --kinds tags-80 --gap-limit 40
+
+  # Scan using your own Bitcoin Core node via cookie auth:
+  pqsb-recover --rpc-url http://127.0.0.1:8332 --rpc-cookie ~/.bitcoin/.cookie scan";
+
+const SPEND_AFTER_HELP: &str = "\
+EXAMPLES:
+  # Sweep full vault balance (default paper-proven 'fresh' mode):
+  pqsb-recover spend --kind tags-80 --index 0 --to <YOUR_BITCOIN_ADDRESS>
+
+  # Faster SegWit grinding (~2x) with explicit fee rate and non-interactive confirm:
+  pqsb-recover spend --kind tags-80 --index 0 --to <YOUR_BITCOIN_ADDRESS> --mode two-level --fee-rate 10 --yes
+
+  # Dry-run without broadcasting (prints signed raw transaction hex):
+  pqsb-recover spend --kind tags-80 --index 0 --to <YOUR_BITCOIN_ADDRESS> --dry-run
+
+  # Air-gapped step 1 (online, seedless): export UTXO using watch bundle:
+  pqsb-recover spend --watch-file watch.json --kind tags-80 --index 0 --save-offline-utxo utxo.json
+
+  # Air-gapped step 2 (offline): sign without any network calls:
+  pqsb-recover spend --offline-utxo utxo.json --kind tags-80 --index 0 --to <YOUR_BITCOIN_ADDRESS> --fee-rate 10";
+
+const BROADCAST_AFTER_HELP: &str = "\
+EXAMPLES:
+  # Rebroadcast an unbroadcast spend recorded in the local ledger (seedless):
+  pqsb-recover --network mainnet broadcast --kind tags-80 --index 0 --script-hash <64_HEX_CHARS>
+
+  # Broadcast a raw signed transaction hex file from an air-gapped machine:
+  pqsb-recover --network mainnet broadcast --kind tags-80 --raw-tx signed_tx.hex
+
+  # Submit a legacy-124 spend via MARA Slipstream:
+  pqsb-recover --network mainnet broadcast --kind legacy-124 --raw-tx legacy_tx.hex";
+
+const EXPORT_WATCH_AFTER_HELP: &str = "\
+EXAMPLES:
+  # Export 20 public-only watch descriptors per kind on an air-gapped machine:
+  pqsb-recover --network mainnet export-watch --count 20 --out watch.json
+
+  # Export only tags-80 descriptors starting at index 0 to stdout:
+  pqsb-recover --network mainnet export-watch --kinds tags-80 --count 50";
+
+const SCAN_WATCH_AFTER_HELP: &str = "\
+EXAMPLES:
+  # Scan an exported watch bundle on an online machine without entering a seed:
+  pqsb-recover --network mainnet scan-watch --watch-file watch.json
+
+  # Emit JSON output for scripting:
+  pqsb-recover --network mainnet --json scan-watch --watch-file watch.json";
+
+const STATUS_AFTER_HELP: &str = "\
+EXAMPLES:
+  # Show all burned vaults, unbroadcast spends, and paused checkpoints across networks:
+  pqsb-recover status
+
+  # Filter local ledger status to mainnet only:
+  pqsb-recover --network mainnet status
+
+  # Emit machine-readable JSON (never includes checkpoint search seeds):
+  pqsb-recover --json status";
+
+const DOCTOR_AFTER_HELP: &str = "\
+EXAMPLES:
+  # Verify CPU acceleration, Lean script certificates, ledger perms, and chain backend:
+  pqsb-recover doctor
+
+  # Verify an air-gapped signing environment with zero network calls:
+  pqsb-recover doctor --offline
+
+  # Machine-readable health report on testnet4:
+  pqsb-recover --network testnet4 --json doctor";
 
 /// Standalone open-source recovery CLI for Lygos PQSB Quantum Vaults.
 #[derive(Debug, Parser)]
 #[command(
     name = "pqsb-recover",
     version,
-    about = "Independently discover, verify, and spend Lygos PQSB Quantum Vaults from a BIP-39 seed phrase"
+    about = "Independently discover, verify, and spend Lygos PQSB Quantum Vaults from a BIP-39 seed phrase",
+    after_help = CLI_AFTER_HELP
 )]
 #[allow(
     clippy::struct_excessive_bools,
@@ -117,13 +230,43 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub json: bool,
 
+    /// Control ANSI color output (`auto`, `always`, `never`).
+    #[arg(long, global = true, value_enum, default_value_t = ColorArg::Auto)]
+    pub color: ColorArg,
+
+    /// Suppress non-essential stderr progress indicators and next-step hints.
+    #[arg(short = 'q', long, global = true)]
+    pub quiet: bool,
+
     /// Network request timeout in seconds.
     #[arg(long, global = true, default_value_t = 30, value_name = "SECS")]
     pub timeout_secs: u64,
 
-    /// Recovery operation to perform.
+    /// Recovery operation to perform (omit in an interactive terminal to launch the guided wizard).
     #[command(subcommand)]
-    pub command: Command,
+    pub command: Option<Command>,
+}
+
+/// ANSI color preference CLI argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum ColorArg {
+    #[default]
+    #[value(name = "auto")]
+    Auto,
+    #[value(name = "always")]
+    Always,
+    #[value(name = "never")]
+    Never,
+}
+
+impl From<ColorArg> for ColorChoice {
+    fn from(value: ColorArg) -> Self {
+        match value {
+            ColorArg::Auto => Self::Auto,
+            ColorArg::Always => Self::Always,
+            ColorArg::Never => Self::Never,
+        }
+    }
 }
 
 /// Supported Bitcoin networks.
@@ -198,26 +341,89 @@ impl From<SpendModeArg> for SpendMode {
 /// Top-level CLI subcommands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Guided interactive recovery wizard (default when run in a terminal with no subcommand).
+    #[command(visible_alias = "wizard", after_help = RECOVER_AFTER_HELP)]
+    Recover(RecoverArgs),
+
     /// Scan derived PQSB vaults across lock kinds using gap-limit discovery.
+    #[command(after_help = SCAN_AFTER_HELP)]
     Scan(ScanArgs),
 
     /// Grind, verify, and (unless --dry-run) broadcast a PQSB vault spend.
+    #[command(after_help = SPEND_AFTER_HELP)]
     Spend(SpendArgs),
 
     /// Rebroadcast a saved ledger spend or raw signed transaction without a seed phrase.
+    #[command(after_help = BROADCAST_AFTER_HELP)]
     Broadcast(BroadcastArgs),
 
     /// Derive and export public-only watch descriptors (zero secrets) for air-gapped scanning.
+    #[command(after_help = EXPORT_WATCH_AFTER_HELP)]
     ExportWatch(ExportWatchArgs),
 
     /// Scan an exported WatchBundle JSON on an online machine without any seed phrase.
+    #[command(after_help = SCAN_WATCH_AFTER_HELP)]
     ScanWatch(ScanWatchArgs),
+
+    /// Inspect local burn ledger, unbroadcast spends, and paused checkpoints without a seed phrase.
+    #[command(visible_alias = "ledger", after_help = STATUS_AFTER_HELP)]
+    Status(StatusArgs),
+
+    /// Run self-diagnostics (CPU SHA-256 acceleration, Lean certificates, ledger, backend health).
+    #[command(after_help = DOCTOR_AFTER_HELP)]
+    Doctor(DoctorArgs),
 
     /// Derive a single vault's label, address/script size, script hash, and Lean certificate status.
     Derive(DeriveArgs),
 
     /// Independently verify a signed PQSB spend transaction through the pure-Rust consensus gate.
     VerifyTx(VerifyTxArgs),
+}
+
+/// Arguments for `pqsb-recover recover` (guided interactive recovery wizard).
+#[derive(Debug, Clone, Args)]
+pub struct RecoverArgs {
+    /// Comma-separated lock kinds to scan.
+    #[arg(long, default_value = DEFAULT_KINDS_CSV, value_name = "CSV")]
+    pub kinds: String,
+
+    /// First vault index to inspect per lock kind.
+    #[arg(long, default_value_t = 0)]
+    pub start_index: u32,
+
+    /// Stop scanning a kind after this many consecutive unused indices.
+    #[arg(long, default_value_t = 20)]
+    pub gap_limit: u32,
+
+    /// CPU worker threads (`0` uses all available logical cores).
+    #[arg(long, default_value_t = 0)]
+    pub threads: usize,
+
+    /// Build, sign, consensus-verify, and print raw tx hex without broadcasting.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Custom Slipstream-compatible miner relay URL for nonstandard `legacy-124` spends.
+    #[arg(long, value_name = "URL")]
+    pub slipstream_url: Option<String>,
+
+    /// Environment variable holding an optional Slipstream relay Bearer API key.
+    #[arg(long, value_name = "VAR")]
+    pub slipstream_api_key_env: Option<String>,
+}
+
+impl Default for RecoverArgs {
+    fn default() -> Self {
+        Self {
+            kinds: DEFAULT_KINDS_CSV.to_owned(),
+            start_index: 0,
+            gap_limit: 20,
+            threads: 0,
+            dry_run: false,
+            slipstream_url: None,
+            slipstream_api_key_env: None,
+        }
+    }
 }
 
 /// Arguments for `pqsb-recover scan`.
@@ -294,6 +500,10 @@ pub struct SpendArgs {
     /// Build, sign, consensus-verify, and print raw tx hex without broadcasting.
     #[arg(long)]
     pub dry_run: bool,
+
+    /// Skip the interactive pre-spend review confirmation prompt.
+    #[arg(short = 'y', long)]
+    pub yes: bool,
 
     /// Air-gapped spend from an OfflineUtxoFile JSON (makes zero network calls).
     #[arg(long, value_name = "PATH", conflicts_with = "save_offline_utxo")]
@@ -374,6 +584,10 @@ pub struct BroadcastArgs {
     /// Environment variable holding an optional Slipstream relay Bearer API key.
     #[arg(long, value_name = "VAR")]
     pub slipstream_api_key_env: Option<String>,
+
+    /// Skip the interactive pre-broadcast confirmation prompt.
+    #[arg(short = 'y', long)]
+    pub yes: bool,
 }
 
 /// Arguments for `pqsb-recover export-watch`.
@@ -402,6 +616,18 @@ pub struct ScanWatchArgs {
     /// Path to a WatchBundle JSON file exported by `pqsb-recover export-watch`.
     #[arg(long, alias = "bundle", value_name = "PATH")]
     pub watch_file: PathBuf,
+}
+
+/// Arguments for `pqsb-recover status`.
+#[derive(Debug, Args)]
+pub struct StatusArgs {}
+
+/// Arguments for `pqsb-recover doctor`.
+#[derive(Debug, Args)]
+pub struct DoctorArgs {
+    /// Skip all network / chain backend checks (for air-gapped machines).
+    #[arg(long)]
+    pub offline: bool,
 }
 
 /// Arguments for `pqsb-recover derive`.
@@ -472,12 +698,133 @@ struct BroadcastOutput {
     ledger_updated: bool,
 }
 
+/// Redacted summary of a spent vault for `status` output (omits raw tx hex).
+#[derive(Debug, Serialize)]
+struct StatusSpentSummary {
+    network: String,
+    kind: String,
+    index: u32,
+    script_hash: String,
+    funding_txid: String,
+    funding_vout: u32,
+    spend_txid: String,
+    spend_mode: String,
+    broadcast: bool,
+    has_raw_tx: bool,
+    recorded_at_unix: u64,
+}
+
+impl From<&SpentVaultRecord> for StatusSpentSummary {
+    fn from(rec: &SpentVaultRecord) -> Self {
+        Self {
+            network: rec.network.clone(),
+            kind: rec.kind.clone(),
+            index: rec.index,
+            script_hash: rec.script_hash.clone(),
+            funding_txid: rec.funding_txid.clone(),
+            funding_vout: rec.funding_vout,
+            spend_txid: rec.spend_txid.clone(),
+            spend_mode: rec.spend_mode.clone(),
+            broadcast: rec.broadcast,
+            has_raw_tx: !rec.raw_tx_hex.trim().is_empty(),
+            recorded_at_unix: rec.recorded_at_unix,
+        }
+    }
+}
+
+/// Redacted summary of a paused search checkpoint for `status` output.
+///
+/// SECURITY: Intentionally omits `search_seed_hex` and `checkpoint_hex` so secret
+/// search entropy is never printed or serialized by `status`.
+#[derive(Debug, Serialize)]
+struct StatusCheckpointSummary {
+    network: String,
+    kind: String,
+    index: u32,
+    script_hash: String,
+    funding_txid: String,
+    funding_vout: u32,
+    destination: String,
+    change_address: Option<String>,
+    amount_sats: u64,
+    fee_sats: u64,
+    spend_mode: String,
+    tries: u64,
+    updated_at_unix: u64,
+}
+
+impl From<&SearchCheckpointRecord> for StatusCheckpointSummary {
+    fn from(cp: &SearchCheckpointRecord) -> Self {
+        Self {
+            network: cp.network.clone(),
+            kind: cp.kind.clone(),
+            index: cp.index,
+            script_hash: cp.script_hash.clone(),
+            funding_txid: cp.funding_txid.clone(),
+            funding_vout: cp.funding_vout,
+            destination: cp.destination.clone(),
+            change_address: cp.change_address.clone(),
+            amount_sats: cp.amount_sats,
+            fee_sats: cp.fee_sats,
+            spend_mode: cp.spend_mode.clone(),
+            tries: cp.tries,
+            updated_at_unix: cp.updated_at_unix,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct StatusReport {
+    ledger_path: String,
+    ledger_exists: bool,
+    permissions_ok: Option<bool>,
+    permissions_octal: Option<String>,
+    network_filter: Option<String>,
+    spent_count: usize,
+    unbroadcast_count: usize,
+    checkpoint_count: usize,
+    spent: Vec<StatusSpentSummary>,
+    checkpoints: Vec<StatusCheckpointSummary>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum CheckStatus {
+    Pass,
+    Warn,
+    Fail,
+}
+
+#[derive(Debug, Serialize)]
+struct DoctorCheck {
+    name: &'static str,
+    status: CheckStatus,
+    detail: String,
+}
+
+#[derive(Debug, Serialize)]
+struct DoctorReport {
+    network: Network,
+    offline: bool,
+    ok: bool,
+    checks: Vec<DoctorCheck>,
+}
+
 impl Cli {
-    fn effective_network(&self) -> Network {
+    /// Resolve ANSI color style for `stderr` honoring `--color`, `NO_COLOR`, and `CLICOLOR_FORCE`.
+    pub fn stderr_style(&self) -> Style {
+        Style::for_stderr(self.color.into())
+    }
+
+    pub(crate) fn stdout_style(&self) -> Style {
+        Style::for_stdout(self.color.into())
+    }
+
+    pub(crate) fn effective_network(&self) -> Network {
         self.network.map_or(Network::Mainnet, Into::into)
     }
 
-    fn seed_source(&self) -> SeedSource {
+    pub(crate) fn seed_source(&self) -> SeedSource {
         if self.seed_stdin {
             SeedSource::Stdin
         } else if let Some(path) = &self.seed_file {
@@ -487,7 +834,7 @@ impl Cli {
         }
     }
 
-    fn timeout(&self) -> Result<Duration> {
+    pub(crate) fn timeout(&self) -> Result<Duration> {
         if self.timeout_secs == 0 {
             return Err(RecoverError::InvalidInput(
                 "--timeout-secs must be at least 1".to_owned(),
@@ -496,7 +843,7 @@ impl Cli {
         Ok(Duration::from_secs(self.timeout_secs))
     }
 
-    fn open_ledger(&self) -> Result<LocalLedger> {
+    pub(crate) fn open_ledger(&self) -> Result<LocalLedger> {
         if self.no_state {
             return Ok(LocalLedger::ephemeral());
         }
@@ -507,7 +854,7 @@ impl Cli {
         LocalLedger::open(path)
     }
 
-    fn build_backend(&self, network: Network) -> Result<Box<dyn ChainBackend>> {
+    pub(crate) fn build_backend(&self, network: Network) -> Result<Box<dyn ChainBackend>> {
         let timeout = self.timeout()?;
 
         if let Some(rpc_url) = &self.rpc_url {
@@ -565,14 +912,80 @@ pub fn run(control: &Control, search_active: &AtomicBool) -> Result<()> {
 /// and active-search indicator.
 pub fn dispatch(cli: &Cli, control: &Control, search_active: &AtomicBool) -> Result<()> {
     match &cli.command {
-        Command::Scan(args) => cmd_scan(cli, args, control),
-        Command::Spend(args) => cmd_spend(cli, args, control, search_active),
-        Command::Broadcast(args) => cmd_broadcast(cli, args),
-        Command::ExportWatch(args) => cmd_export_watch(cli, args),
-        Command::ScanWatch(args) => cmd_scan_watch(cli, args, control),
-        Command::Derive(args) => cmd_derive(cli, args),
-        Command::VerifyTx(args) => cmd_verify_tx(cli, args),
+        None => {
+            if ui::is_interactive_tty() && !cli.json && !cli.seed_stdin {
+                wizard::run_wizard(cli, &RecoverArgs::default(), control, search_active)
+            } else {
+                let mut cmd = Cli::command();
+                let mut stderr = io::stderr().lock();
+                let _ = cmd.write_help(&mut stderr);
+                let _ = writeln!(stderr);
+                Err(RecoverError::InvalidInput(
+                    "no subcommand specified (run interactively in a terminal for the guided wizard, or pass --help for subcommands)"
+                        .to_owned(),
+                ))
+            }
+        }
+        Some(Command::Recover(args)) => wizard::run_wizard(cli, args, control, search_active),
+        Some(Command::Scan(args)) => cmd_scan(cli, args, control),
+        Some(Command::Spend(args)) => cmd_spend(cli, args, control, search_active),
+        Some(Command::Broadcast(args)) => cmd_broadcast(cli, args),
+        Some(Command::ExportWatch(args)) => cmd_export_watch(cli, args),
+        Some(Command::ScanWatch(args)) => cmd_scan_watch(cli, args, control),
+        Some(Command::Status(args)) => cmd_status(cli, args),
+        Some(Command::Doctor(args)) => cmd_doctor(cli, args),
+        Some(Command::Derive(args)) => cmd_derive(cli, args),
+        Some(Command::VerifyTx(args)) => cmd_verify_tx(cli, args),
     }
+}
+
+pub(crate) fn format_seed_loaded_line(seed: &SeedMaterial, style: Style) -> String {
+    let words = if seed.word_count() > 0 {
+        format!("{} words", seed.word_count())
+    } else {
+        "raw seed".to_owned()
+    };
+    let pass = if seed.has_passphrase() { "yes" } else { "none" };
+    format!(
+        "{} {words} | passphrase: {pass} | BIP-32 master fingerprint: {}",
+        style.green_bold("Seed loaded:"),
+        style.cyan_bold(&seed.master_fingerprint_hex()),
+    )
+}
+
+pub(crate) fn render_review_card_for_spend(review: &SpendReview, style: Style) -> String {
+    let funding_outpoint = format!("{}:{}", review.funding_txid, review.funding_vout);
+    let vault_target = review
+        .address
+        .as_deref()
+        .unwrap_or(review.script_hash.as_str());
+    let broadcast_target = if review.dry_run {
+        ""
+    } else {
+        review.broadcast_target.as_str()
+    };
+    let card = ReviewCardData {
+        network: review.network,
+        kind: review.kind,
+        index: review.index,
+        vault_target,
+        funding_outpoint: &funding_outpoint,
+        input_sats: review.input_sats,
+        destination: &review.destination,
+        output_sats: review.output_sats,
+        change_address: review.change_address.as_deref(),
+        change_sats: review.change_sats,
+        fee_sats: review.fee_sats,
+        vsize_bound: review.vsize_bound,
+        effective_sat_vb: review.effective_sat_vb,
+        spend_mode: review.spend_mode,
+        threads: review.threads,
+        resuming_tries: review.resuming_tries,
+        broadcast_target,
+        dry_run: review.dry_run,
+        warnings: &review.warnings,
+    };
+    ui::format_review_card(&card, style, true)
 }
 
 fn cmd_scan(cli: &Cli, args: &ScanArgs, control: &Control) -> Result<()> {
@@ -582,21 +995,41 @@ fn cmd_scan(cli: &Cli, args: &ScanArgs, control: &Control) -> Result<()> {
     let ledger = cli.open_ledger()?;
     let seed = SeedMaterial::load(&cli.seed_source(), true, cli.no_passphrase)?;
 
+    let stderr_style = cli.stderr_style();
+    if !cli.json && !cli.quiet {
+        eprintln!("{}", format_seed_loaded_line(&seed, stderr_style));
+    }
+
     let opts = ScanOptions {
         kinds,
         start_index: args.start_index,
         gap_limit: args.gap_limit,
         include_unused: args.include_unused,
     };
-    let report = scan_vaults(
+
+    let mut spinner = ScanSpinner::new(!cli.json && !cli.quiet, stderr_style);
+    let report = scan_vaults_with_progress(
         seed.slip21_key(),
         network,
         backend.as_ref(),
         &ledger,
         &opts,
         control,
+        |progress| {
+            spinner.update(
+                network,
+                backend.name(),
+                progress.kind,
+                progress.index,
+                progress.vaults_checked,
+                progress.funded_found,
+                progress.total_hint,
+            );
+        },
     )?;
-    render_scan_report(&report, cli.json)
+    spinner.finish();
+
+    render_scan_report_styled(&report, cli.json, cli.quiet, cli.stdout_style(), None, true)
 }
 
 fn cmd_scan_watch(cli: &Cli, args: &ScanWatchArgs, control: &Control) -> Result<()> {
@@ -614,8 +1047,30 @@ fn cmd_scan_watch(cli: &Cli, args: &ScanWatchArgs, control: &Control) -> Result<
 
     let backend = cli.build_backend(bundle_network)?;
     let ledger = cli.open_ledger()?;
-    let report = scan_watch_bundle(&bundle, backend.as_ref(), &ledger, control)?;
-    render_scan_report(&report, cli.json)
+    let stderr_style = cli.stderr_style();
+    let mut spinner = ScanSpinner::new(!cli.json && !cli.quiet, stderr_style);
+    let report =
+        scan_watch_bundle_with_progress(&bundle, backend.as_ref(), &ledger, control, |progress| {
+            spinner.update(
+                bundle_network,
+                backend.name(),
+                progress.kind,
+                progress.index,
+                progress.vaults_checked,
+                progress.funded_found,
+                progress.total_hint,
+            );
+        })?;
+    spinner.finish();
+
+    render_scan_report_styled(
+        &report,
+        cli.json,
+        cli.quiet,
+        cli.stdout_style(),
+        Some(&args.watch_file),
+        true,
+    )
 }
 
 fn cmd_export_watch(cli: &Cli, args: &ExportWatchArgs) -> Result<()> {
@@ -627,6 +1082,9 @@ fn cmd_export_watch(cli: &Cli, args: &ExportWatchArgs) -> Result<()> {
     let network = cli.effective_network();
     let kinds = parse_kinds_csv(&args.kinds)?;
     let seed = SeedMaterial::load(&cli.seed_source(), true, cli.no_passphrase)?;
+    if !cli.json && !cli.quiet && args.out.is_some() {
+        eprintln!("{}", format_seed_loaded_line(&seed, cli.stderr_style()));
+    }
 
     let bundle = build_watch_bundle(
         seed.slip21_key(),
@@ -646,10 +1104,12 @@ fn cmd_export_watch(cli: &Cli, args: &ExportWatchArgs) -> Result<()> {
             };
             print_json(&summary)?;
         } else {
+            let style = cli.stdout_style();
             println!(
-                "Exported {} public-only watch entries for {} to {} (contains zero secrets).",
+                "{} {} public-only watch entries for {} to {} (contains zero secrets).",
+                style.green_bold("Exported"),
                 bundle.entries.len(),
-                bundle.network,
+                style.network_badge(network),
                 out_path.display()
             );
         }
@@ -669,7 +1129,7 @@ fn cmd_derive(cli: &Cli, args: &DeriveArgs) -> Result<()> {
     if cli.json {
         print_json(&info)?;
     } else {
-        print_derived_vault(&info);
+        print_derived_vault(&info, &seed.master_fingerprint_hex(), cli.stdout_style());
     }
     Ok(())
 }
@@ -694,9 +1154,513 @@ fn cmd_verify_tx(cli: &Cli, args: &VerifyTxArgs) -> Result<()> {
     if cli.json {
         print_json(&report)?;
     } else {
-        print_verified_tx(&report);
+        print_verified_tx(&report, cli.stdout_style());
     }
     Ok(())
+}
+
+fn cmd_status(cli: &Cli, _args: &StatusArgs) -> Result<()> {
+    if cli.no_state {
+        return Err(RecoverError::InvalidInput(
+            "cannot inspect local ledger with --no-state; omit --no-state or pass --state-file <PATH>"
+                .to_owned(),
+        ));
+    }
+
+    let ledger = cli.open_ledger()?;
+    let network_filter = cli.network.map(Network::from);
+    let report = build_status_report(&ledger, network_filter);
+
+    if cli.json {
+        return print_json(&report);
+    }
+
+    render_status_report(&report, cli.state_file.as_deref(), cli.stdout_style());
+    Ok(())
+}
+
+fn build_status_report(ledger: &LocalLedger, network_filter: Option<Network>) -> StatusReport {
+    let ledger_path = ledger
+        .path()
+        .map_or_else(|| "<ephemeral>".to_owned(), |p| p.display().to_string());
+    let ledger_exists = ledger.path().is_some_and(Path::exists);
+    let permissions_ok = ledger.file_permissions_ok();
+    let permissions_octal = ledger.file_mode_octal().map(|mode| format!("{mode:04o}"));
+
+    let spent: Vec<StatusSpentSummary> = ledger
+        .all_spent()
+        .iter()
+        .filter(|r| network_filter.is_none_or(|n| r.network == n.label()))
+        .map(StatusSpentSummary::from)
+        .collect();
+
+    let checkpoints: Vec<StatusCheckpointSummary> = ledger
+        .all_checkpoints()
+        .iter()
+        .filter(|cp| network_filter.is_none_or(|n| cp.network == n.label()))
+        .map(StatusCheckpointSummary::from)
+        .collect();
+
+    let unbroadcast_count = spent.iter().filter(|r| !r.broadcast).count();
+
+    StatusReport {
+        ledger_path,
+        ledger_exists,
+        permissions_ok,
+        permissions_octal,
+        network_filter: network_filter.map(|n| n.label().to_owned()),
+        spent_count: spent.len(),
+        unbroadcast_count,
+        checkpoint_count: checkpoints.len(),
+        spent,
+        checkpoints,
+    }
+}
+
+fn render_status_report(report: &StatusReport, custom_state_file: Option<&Path>, style: Style) {
+    let perm_display = match (report.ledger_exists, report.permissions_ok) {
+        (false, _) | (_, None) => style.dim("not created yet"),
+        (true, Some(true)) => {
+            if let Some(octal) = &report.permissions_octal {
+                style.green(&format!("{octal} (OK)"))
+            } else {
+                style.green("OK")
+            }
+        }
+        (true, Some(false)) => {
+            if let Some(octal) = &report.permissions_octal {
+                style.yellow_bold(&format!("{octal} (WARNING: permissive — run chmod 0600)"))
+            } else {
+                style.yellow_bold("WARNING: permissive")
+            }
+        }
+    };
+
+    println!("{} {}", style.bold("Ledger file:"), report.ledger_path);
+    println!("{} {perm_display}", style.bold("Permissions:"));
+    if let Some(net) = &report.network_filter {
+        println!("{} {net}", style.bold("Network filter:"));
+    }
+
+    if report.spent.is_empty() && report.checkpoints.is_empty() {
+        println!(
+            "\n{}",
+            style.dim("No spent vaults or paused checkpoints recorded.")
+        );
+        return;
+    }
+
+    render_status_spent_section(report, custom_state_file, style);
+    render_status_checkpoints_section(report, style);
+}
+
+fn render_status_spent_section(
+    report: &StatusReport,
+    custom_state_file: Option<&Path>,
+    style: Style,
+) {
+    if report.spent.is_empty() {
+        return;
+    }
+
+    println!(
+        "\n{} ({} total, {} unbroadcast)",
+        style.white_bold("Spent / Burned Vaults"),
+        report.spent_count,
+        report.unbroadcast_count,
+    );
+    println!(
+        "{:<8}  {:<12}  {:>6}  {:<11}  {:<13}  {:<16}  Spend Txid",
+        "Network", "Kind", "Index", "Status", "Mode", "ScriptHash",
+    );
+    println!("{}", style.dim(&"-".repeat(138)));
+
+    for rec in &report.spent {
+        let status_badge = if rec.broadcast {
+            style.green_bold(&format!("{:<11}", "BROADCAST"))
+        } else {
+            style.red_bold(&format!("{:<11}", "UNBROADCAST"))
+        };
+        let hash_prefix: String = rec.script_hash.chars().take(16).collect();
+        println!(
+            "{:<8}  {:<12}  {:>6}  {}  {:<13}  {:<16}  {}",
+            rec.network,
+            rec.kind,
+            rec.index,
+            status_badge,
+            rec.spend_mode,
+            hash_prefix,
+            rec.spend_txid,
+        );
+    }
+
+    let unbroadcast: Vec<&StatusSpentSummary> =
+        report.spent.iter().filter(|r| !r.broadcast).collect();
+    if !unbroadcast.is_empty() {
+        println!(
+            "\n{}",
+            style.red_bold("Action required — unbroadcast signed spends")
+        );
+        println!(
+            "{}",
+            style.yellow(
+                "Do NOT re-grind these vaults. Rebroadcast the exact saved transaction with:"
+            )
+        );
+        let state_flag = custom_state_file
+            .map_or_default(|p| format!(" --state-file {}", ui::shell_quote_path(p)));
+        for rec in unbroadcast {
+            println!(
+                "  pqsb-recover --network {}{state_flag} broadcast --kind {} --index {} --script-hash {}",
+                rec.network, rec.kind, rec.index, rec.script_hash,
+            );
+        }
+    }
+}
+
+fn render_status_checkpoints_section(report: &StatusReport, style: Style) {
+    if report.checkpoints.is_empty() {
+        return;
+    }
+
+    println!(
+        "\n{} ({})",
+        style.white_bold("Paused Search Checkpoints"),
+        report.checkpoint_count,
+    );
+    println!(
+        "{:<8}  {:<12}  {:>6}  {:<13}  {:>14}  {:>14}  {:>10}  Destination",
+        "Network", "Kind", "Index", "Mode", "Tries", "Amount sats", "Fee sats",
+    );
+    println!("{}", style.dim(&"-".repeat(126)));
+
+    for cp in &report.checkpoints {
+        println!(
+            "{:<8}  {:<12}  {:>6}  {:<13}  {:>14}  {:>14}  {:>10}  {}",
+            cp.network,
+            cp.kind,
+            cp.index,
+            cp.spend_mode,
+            ui::format_sats_commas(cp.tries),
+            ui::format_sats_commas(cp.amount_sats),
+            ui::format_sats_commas(cp.fee_sats),
+            cp.destination,
+        );
+    }
+    println!(
+        "{}",
+        style.dim(
+            "Re-run the exact same `pqsb-recover spend ...` command (same destination, amount, fee, and mode) to resume."
+        )
+    );
+}
+
+fn cmd_doctor(cli: &Cli, args: &DoctorArgs) -> Result<()> {
+    let network = cli.effective_network();
+    let checks = vec![
+        check_runtime(),
+        check_lean_certificates(network),
+        check_ledger(cli),
+        check_chain_backend(cli, network, args.offline),
+    ];
+
+    let any_fail = checks.iter().any(|c| c.status == CheckStatus::Fail);
+    let report = DoctorReport {
+        network,
+        offline: args.offline,
+        ok: !any_fail,
+        checks,
+    };
+
+    if cli.json {
+        print_json(&report)?;
+    } else {
+        render_doctor_report(&report, cli.stdout_style());
+    }
+
+    if any_fail {
+        return Err(RecoverError::DoctorFailed);
+    }
+    Ok(())
+}
+
+fn check_runtime() -> DoctorCheck {
+    let version = env!("CARGO_PKG_VERSION");
+    let os = env::consts::OS;
+    let arch = env::consts::ARCH;
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let sha_accel = ui::cpu_sha256_acceleration();
+    DoctorCheck {
+        name: "runtime",
+        status: CheckStatus::Pass,
+        detail: format!(
+            "pqsb-recover v{version} | {os}/{arch} | CPU: {cores} logical core(s) | SHA-256: {sha_accel}"
+        ),
+    }
+}
+
+fn check_lean_certificates(network: Network) -> DoctorCheck {
+    let test_key = [0u8; 32];
+    let tags = derive_vault_info(&test_key, network, LockKind::Tags80, 0);
+    let pins = derive_vault_info(&test_key, network, LockKind::Pins80, 0);
+    match (tags, pins) {
+        (Ok(t), Ok(p)) if t.lean_cert_verified && p.lean_cert_verified => DoctorCheck {
+            name: "lean_certificates",
+            status: CheckStatus::Pass,
+            detail: format!(
+                "tags-80 ({} B) and pins-80 ({} B) exact Lean byte-certificates verified on {network}",
+                ui::format_sats_commas(u64::try_from(t.script_bytes).unwrap_or(u64::MAX)),
+                ui::format_sats_commas(u64::try_from(p.script_bytes).unwrap_or(u64::MAX)),
+            ),
+        },
+        (Ok(t), Ok(p)) => DoctorCheck {
+            name: "lean_certificates",
+            status: CheckStatus::Fail,
+            detail: format!(
+                "unexpected Lean certificate status: tags-80={}, pins-80={}",
+                t.lean_cert_verified, p.lean_cert_verified
+            ),
+        },
+        (Err(err), _) => DoctorCheck {
+            name: "lean_certificates",
+            status: CheckStatus::Fail,
+            detail: format!("tags-80 Lean certificate check failed: {err}"),
+        },
+        (_, Err(err)) => DoctorCheck {
+            name: "lean_certificates",
+            status: CheckStatus::Fail,
+            detail: format!("pins-80 Lean certificate check failed: {err}"),
+        },
+    }
+}
+
+fn check_ledger(cli: &Cli) -> DoctorCheck {
+    if cli.no_state {
+        return DoctorCheck {
+            name: "ledger",
+            status: CheckStatus::Pass,
+            detail: "disabled (--no-state, ephemeral in-memory mode)".to_owned(),
+        };
+    }
+
+    let path = match &cli.state_file {
+        Some(path) => path.clone(),
+        None => match LocalLedger::default_path() {
+            Ok(p) => p,
+            Err(err) => {
+                return DoctorCheck {
+                    name: "ledger",
+                    status: CheckStatus::Fail,
+                    detail: err.to_string(),
+                };
+            }
+        },
+    };
+
+    let ledger = match LocalLedger::open(path.clone()) {
+        Ok(l) => l,
+        Err(err) => {
+            return DoctorCheck {
+                name: "ledger",
+                status: CheckStatus::Fail,
+                detail: err.to_string(),
+            };
+        }
+    };
+
+    let spent = ledger.all_spent().len();
+    let unbroadcast = ledger.all_spent().iter().filter(|r| !r.broadcast).count();
+    let checkpoints = ledger.all_checkpoints().len();
+    let perms_ok = ledger.file_permissions_ok();
+    let mode_octal = ledger.file_mode_octal();
+
+    let perm_str = match (perms_ok, mode_octal) {
+        (None, _) => "not created yet".to_owned(),
+        (Some(true), Some(m)) => format!("{m:04o} (OK)"),
+        (Some(true), None) => "OK".to_owned(),
+        (Some(false), Some(m)) => format!("{m:04o} (permissive — run chmod 0600)"),
+        (Some(false), None) => "permissive".to_owned(),
+    };
+
+    let status = if perms_ok == Some(false) || unbroadcast > 0 {
+        CheckStatus::Warn
+    } else {
+        CheckStatus::Pass
+    };
+
+    let unbcast_note = if unbroadcast > 0 {
+        format!(", {unbroadcast} unbroadcast — run `pqsb-recover status`")
+    } else {
+        String::new()
+    };
+
+    DoctorCheck {
+        name: "ledger",
+        status,
+        detail: format!(
+            "{} | perms: {perm_str} | spent: {spent}{unbcast_note}, checkpoints: {checkpoints}",
+            path.display()
+        ),
+    }
+}
+
+fn check_chain_backend(cli: &Cli, network: Network, offline: bool) -> DoctorCheck {
+    if offline {
+        return DoctorCheck {
+            name: "chain_backend",
+            status: CheckStatus::Pass,
+            detail: "skipped (--offline)".to_owned(),
+        };
+    }
+
+    let backend = match cli.build_backend(network) {
+        Ok(b) => b,
+        Err(err) => {
+            return DoctorCheck {
+                name: "chain_backend",
+                status: CheckStatus::Fail,
+                detail: err.to_string(),
+            };
+        }
+    };
+
+    if let Err(err) = backend.verify_network(network) {
+        return DoctorCheck {
+            name: "chain_backend",
+            status: CheckStatus::Fail,
+            detail: format!("{} ({network}): {err}", backend.name()),
+        };
+    }
+
+    let f1 = backend.fee_rate(1);
+    let f3 = backend.fee_rate(3);
+    let f6 = backend.fee_rate(6);
+
+    match (f1, f3, f6) {
+        (Ok(r1), Ok(r3), Ok(r6)) => DoctorCheck {
+            name: "chain_backend",
+            status: CheckStatus::Pass,
+            detail: format!(
+                "{} ({network}, genesis verified) | fees: 1b={r1}, 3b={r3}, 6b={r6} sat/vB",
+                backend.name(),
+            ),
+        },
+        (r1, r3, r6) => {
+            let fmt = |res: Result<u64>| -> String {
+                res.map_or_else(|_| "n/a".to_owned(), |r| format!("{r}"))
+            };
+            DoctorCheck {
+                name: "chain_backend",
+                status: CheckStatus::Warn,
+                detail: format!(
+                    "{} ({network}, genesis verified) | fee estimates partial: 1b={}, 3b={}, 6b={} sat/vB",
+                    backend.name(),
+                    fmt(r1),
+                    fmt(r3),
+                    fmt(r6),
+                ),
+            }
+        }
+    }
+}
+
+fn render_doctor_report(report: &DoctorReport, style: Style) {
+    let mode_tag = if report.offline {
+        format!(" {}", style.yellow_bold("[OFFLINE]"))
+    } else {
+        String::new()
+    };
+    println!(
+        "{}  {}{mode_tag}\n",
+        style.white_bold("pqsb-recover doctor"),
+        style.network_badge(report.network),
+    );
+
+    for check in &report.checks {
+        let badge = match check.status {
+            CheckStatus::Pass => style.green_bold("[PASS]"),
+            CheckStatus::Warn => style.yellow_bold("[WARN]"),
+            CheckStatus::Fail => style.red_bold("[FAIL]"),
+        };
+        println!(
+            "  {badge} {} {}",
+            label_col(style, check.name, 18),
+            check.detail
+        );
+    }
+
+    println!();
+    if report.ok {
+        let has_warn = report.checks.iter().any(|c| c.status == CheckStatus::Warn);
+        if has_warn {
+            println!(
+                "{}",
+                style.yellow_bold("Doctor completed with warnings (review items above).")
+            );
+        } else {
+            println!("{}", style.green_bold("All checks passed."));
+        }
+    } else {
+        println!(
+            "{}",
+            style.red_bold("Doctor failed: resolve failed checks above before recovery.")
+        );
+    }
+}
+
+fn build_spend_request(
+    args: &SpendArgs,
+    network: Network,
+    destination: String,
+    mode: SpendMode,
+    vout_filter: Option<(Txid, u32)>,
+    offline_utxo: Option<OfflineUtxoFile>,
+) -> SpendRequest {
+    let kind: LockKind = args.kind.into();
+    let dry_run = args.dry_run || offline_utxo.is_some();
+    SpendRequest {
+        network,
+        kind,
+        index: args.index,
+        destination,
+        change_address: args.change_to.clone(),
+        send_sats: args.amount_sats,
+        fee_rate_sat_vb: args.fee_rate,
+        fee_sats: args.fee_sats,
+        target_blocks: args.target_blocks,
+        mode,
+        vout_filter,
+        threads: args.threads,
+        dry_run,
+        allow_burned_override: args.allow_burned,
+        allow_multi_utxo_override: args.allow_multi_utxo,
+        allow_unknown_history_override: args.allow_unknown_history,
+        allow_high_fee_override: args.allow_high_fee,
+        offline_utxo,
+        save_offline_utxo_to: None,
+    }
+}
+
+fn confirm_spend_if_interactive(
+    cli: &Cli,
+    args: &SpendArgs,
+    network: Network,
+    review: &SpendReview,
+    stderr_style: Style,
+) -> Result<bool> {
+    if !ui::is_interactive_tty() || args.yes || cli.json || cli.seed_stdin {
+        return Ok(true);
+    }
+    let card = render_review_card_for_spend(review, stderr_style);
+    eprintln!("\n{card}\n");
+    let confirm_prompt = if review.dry_run {
+        "Grind and sign PQSB spend (offline/dry-run, no broadcast)?"
+    } else if network == Network::Mainnet {
+        "Broadcast ONE-TIME PQSB spend on MAINNET? [y/N]: "
+    } else {
+        "Grind and broadcast ONE-TIME PQSB spend? [y/N]: "
+    };
+    ui::confirm_default_no(confirm_prompt, stderr_style)
 }
 
 fn cmd_spend(
@@ -748,8 +1712,27 @@ fn cmd_spend(
 
     let mut ledger = cli.open_ledger()?;
     let seed = SeedMaterial::load(&cli.seed_source(), true, cli.no_passphrase)?;
+    let stderr_style = cli.stderr_style();
+    if !cli.json && !cli.quiet {
+        eprintln!("{}", format_seed_loaded_line(&seed, stderr_style));
+    }
+
+    let req = build_spend_request(args, network, destination, mode, vout_filter, offline_utxo);
+    let prepared = prepare_spend(
+        seed.slip21_key(),
+        &req,
+        backend.as_deref(),
+        relay.as_ref(),
+        &mut ledger,
+    )?;
+
+    if !confirm_spend_if_interactive(cli, args, network, prepared.review(), stderr_style)? {
+        drop(prepared);
+        return Err(RecoverError::Cancelled);
+    }
+
     announce_spend_start(
-        cli.json,
+        cli,
         is_offline,
         args.dry_run,
         network,
@@ -758,42 +1741,33 @@ fn cmd_spend(
         mode,
     );
 
-    let req = SpendRequest {
-        network,
+    let progress_cfg = GrindProgressConfig {
+        enabled: !cli.json && !cli.quiet,
+        style: stderr_style,
         kind,
         index: args.index,
-        destination,
-        change_address: args.change_to.clone(),
-        send_sats: args.amount_sats,
-        fee_rate_sat_vb: args.fee_rate,
-        fee_sats: args.fee_sats,
-        target_blocks: args.target_blocks,
         mode,
-        vout_filter,
-        threads: args.threads,
-        dry_run,
-        allow_burned_override: args.allow_burned,
-        allow_multi_utxo_override: args.allow_multi_utxo,
-        allow_unknown_history_override: args.allow_unknown_history,
-        allow_high_fee_override: args.allow_high_fee,
-        offline_utxo,
-        save_offline_utxo_to: None,
+        threads: prepared.review().threads,
+        resumed_tries: prepared.resume_done(),
+        done_before: control.done(),
+        search_active: Some(search_active),
     };
 
-    let result = spend_vault_tracked(
-        seed.slip21_key(),
-        &req,
-        backend.as_deref(),
-        relay.as_ref(),
-        &mut ledger,
-        control,
-        search_active,
-    )?;
+    let result = ui::with_grind_progress(progress_cfg, control, || {
+        execute_prepared_spend(
+            prepared,
+            backend.as_deref(),
+            relay.as_ref(),
+            &mut ledger,
+            control,
+            Some(search_active),
+        )
+    })?;
 
     if cli.json {
         print_json(&result)?;
     } else {
-        print_spend_result(&result);
+        print_spend_result_styled(&result, cli.stdout_style());
     }
     Ok(())
 }
@@ -802,41 +1776,82 @@ fn default_spend_mode(explicit: Option<SpendModeArg>) -> SpendMode {
     explicit.map_or(SpendMode::Fresh, Into::into)
 }
 
-fn cmd_broadcast(cli: &Cli, args: &BroadcastArgs) -> Result<()> {
-    let network = cli.effective_network();
-    let kind: LockKind = args.kind.into();
-    if kind.family() != Family::Legacy
-        && (args.slipstream_url.is_some() || args.slipstream_api_key_env.is_some())
-    {
-        return Err(RecoverError::InvalidInput(format!(
-            "--slipstream-url and --slipstream-api-key-env apply only to legacy-124 spends, not {}",
-            kind.id()
-        )));
+enum BroadcastTransport {
+    Standard(Box<dyn ChainBackend>),
+    Slipstream(SlipstreamRelay),
+}
+
+impl BroadcastTransport {
+    fn description(&self) -> String {
+        match self {
+            Self::Standard(backend) => match backend.name() {
+                "esplora" => "Esplora".to_owned(),
+                "bitcoin-rpc" => "Bitcoin Core RPC".to_owned(),
+                other => other.to_owned(),
+            },
+            Self::Slipstream(relay) => format!("MARA Slipstream ({})", relay.origin()),
+        }
     }
 
-    if let Some(raw_tx_arg) = &args.raw_tx {
-        let tx = parse_tx_hex_or_file(raw_tx_arg, "raw-tx")?;
-        let (txid, broadcast_via) = broadcast_tx_via_transport(
-            cli,
-            args.slipstream_url.as_deref(),
-            args.slipstream_api_key_env.as_deref(),
-            network,
-            kind,
-            &tx,
-        )?;
-        let out = BroadcastOutput {
-            network,
-            kind,
-            index: None,
-            script_hash: None,
-            txid,
-            broadcast: true,
-            broadcast_via,
-            ledger_updated: false,
+    fn broadcast(&self, tx: &Transaction) -> Result<(Txid, String)> {
+        let expected_txid = tx.compute_txid();
+        let (submitted, via) = match self {
+            Self::Standard(backend) => {
+                let txid = backend.broadcast_standard(tx)?;
+                (txid, backend.name().to_owned())
+            }
+            Self::Slipstream(relay) => {
+                let txid = relay.submit_tx(tx)?;
+                (txid, format!("slipstream ({})", relay.origin()))
+            }
         };
-        return render_broadcast_output(&out, cli.json);
+        if submitted != expected_txid {
+            return Err(RecoverError::SafetyCheck(format!(
+                "broadcast transport returned txid {submitted}, expected {expected_txid}"
+            )));
+        }
+        Ok((submitted, via))
     }
+}
 
+fn build_broadcast_transport(
+    cli: &Cli,
+    args: &BroadcastArgs,
+    network: Network,
+    kind: LockKind,
+) -> Result<BroadcastTransport> {
+    match kind.family() {
+        Family::Pins => {
+            let backend = cli.build_backend(network)?;
+            backend.verify_network(network)?;
+            Ok(BroadcastTransport::Standard(backend))
+        }
+        Family::Legacy => {
+            let relay = build_relay_if_needed(
+                cli,
+                args.slipstream_url.as_deref(),
+                args.slipstream_api_key_env.as_deref(),
+                network,
+                kind,
+                false,
+            )?
+            .ok_or_else(|| {
+                RecoverError::InvalidInput(
+                    "broadcasting a legacy-124 spend requires a Slipstream relay".to_owned(),
+                )
+            })?;
+            relay.verify_chain()?;
+            Ok(BroadcastTransport::Slipstream(relay))
+        }
+    }
+}
+
+fn load_ledger_tx_for_broadcast(
+    cli: &Cli,
+    args: &BroadcastArgs,
+    network: Network,
+    kind: LockKind,
+) -> Result<(LocalLedger, u32, String, Transaction)> {
     let index = args.index.ok_or_else(|| {
         RecoverError::InvalidInput(
             "pass either --raw-tx <HEX_OR_FILE> or --index <N> to broadcast from the local ledger"
@@ -850,7 +1865,7 @@ fn cmd_broadcast(cli: &Cli, args: &BroadcastArgs) -> Result<()> {
         ));
     }
 
-    let mut ledger = cli.open_ledger()?;
+    let ledger = cli.open_ledger()?;
     let record = select_ledger_record_for_broadcast(
         &ledger,
         network,
@@ -882,27 +1897,142 @@ fn cmd_broadcast(cli: &Cli, args: &BroadcastArgs) -> Result<()> {
         )));
     }
 
-    let (txid, broadcast_via) = broadcast_tx_via_transport(
-        cli,
-        args.slipstream_url.as_deref(),
-        args.slipstream_api_key_env.as_deref(),
-        network,
-        kind,
-        &tx,
-    )?;
-    ledger.mark_broadcast(network, kind, index, &record.script_hash, &txid.to_string())?;
+    Ok((ledger, index, record.script_hash, tx))
+}
+
+fn cmd_broadcast(cli: &Cli, args: &BroadcastArgs) -> Result<()> {
+    let network = cli.effective_network();
+    let kind: LockKind = args.kind.into();
+    if kind.family() != Family::Legacy
+        && (args.slipstream_url.is_some() || args.slipstream_api_key_env.is_some())
+    {
+        return Err(RecoverError::InvalidInput(format!(
+            "--slipstream-url and --slipstream-api-key-env apply only to legacy-124 spends, not {}",
+            kind.id()
+        )));
+    }
+
+    if let Some(raw_tx_arg) = &args.raw_tx {
+        let tx = parse_tx_hex_or_file(raw_tx_arg, "raw-tx")?;
+        let transport = build_broadcast_transport(cli, args, network, kind)?;
+        confirm_broadcast_if_interactive(cli, args, network, kind, &tx, &transport)?;
+        let (txid, broadcast_via) = transport.broadcast(&tx)?;
+        let out = BroadcastOutput {
+            network,
+            kind,
+            index: None,
+            script_hash: None,
+            txid,
+            broadcast: true,
+            broadcast_via,
+            ledger_updated: false,
+        };
+        return render_broadcast_output(&out, cli.json, cli.stdout_style());
+    }
+
+    let (mut ledger, index, script_hash, tx) =
+        load_ledger_tx_for_broadcast(cli, args, network, kind)?;
+    let transport = build_broadcast_transport(cli, args, network, kind)?;
+    confirm_broadcast_if_interactive(cli, args, network, kind, &tx, &transport)?;
+    let (txid, broadcast_via) = transport.broadcast(&tx)?;
+    ledger.mark_broadcast(network, kind, index, &script_hash, &txid.to_string())?;
 
     let out = BroadcastOutput {
         network,
         kind,
         index: Some(index),
-        script_hash: Some(record.script_hash),
+        script_hash: Some(script_hash),
         txid,
         broadcast: true,
         broadcast_via,
         ledger_updated: true,
     };
-    render_broadcast_output(&out, cli.json)
+    render_broadcast_output(&out, cli.json, cli.stdout_style())
+}
+
+fn format_broadcast_review(
+    network: Network,
+    kind: LockKind,
+    tx: &Transaction,
+    transport_desc: &str,
+    style: Style,
+) -> String {
+    let txid = tx.compute_txid();
+    let vsize = u64::try_from(tx.vsize()).unwrap_or(u64::MAX);
+
+    let mut payment_outputs: Vec<(String, u64)> = Vec::new();
+    let mut op_return_count = 0usize;
+    let mut total_payment_sats = 0u64;
+
+    for out in &tx.output {
+        let sats = out.value.to_sat();
+        if sats == 0 && out.script_pubkey.is_op_return() {
+            op_return_count = op_return_count.saturating_add(1);
+        } else {
+            let dest = Address::from_script(&out.script_pubkey, network.address_network())
+                .map_or_else(
+                    |_| format!("non-address script ({} bytes)", out.script_pubkey.len()),
+                    |addr| addr.to_string(),
+                );
+            total_payment_sats = total_payment_sats.saturating_add(sats);
+            payment_outputs.push((dest, sats));
+        }
+    }
+
+    let payment_word = if payment_outputs.len() == 1 {
+        "payment"
+    } else {
+        "payments"
+    };
+    let op_return_suffix = match op_return_count {
+        0 => String::new(),
+        1 => " (+ 1 OP_RETURN nonce output)".to_owned(),
+        n => format!(" (+ {n} OP_RETURN outputs)"),
+    };
+
+    let mut lines = vec![
+        style.white_bold("Broadcast Transaction Review"),
+        format!("  Network:   {}", style.network_badge(network)),
+        format!("  Kind:      {}", style.bold(kind.id())),
+        format!("  Txid:      {txid}"),
+        format!("  Vsize:     {} vB", ui::format_sats_commas(vsize)),
+        format!(
+            "  Outputs:   {} {payment_word} ({}){op_return_suffix}",
+            payment_outputs.len(),
+            ui::format_sats_btc(total_payment_sats),
+        ),
+    ];
+    for (idx, (dest, sats)) in payment_outputs.iter().enumerate() {
+        let num = idx.saturating_add(1);
+        lines.push(format!(
+            "    [{num}] {}  {}",
+            style.cyan_bold(dest),
+            style.green_bold(&ui::format_sats_btc(*sats)),
+        ));
+    }
+    lines.push(format!("  Transport: {transport_desc}"));
+    lines.join("\n")
+}
+
+fn confirm_broadcast_if_interactive(
+    cli: &Cli,
+    args: &BroadcastArgs,
+    network: Network,
+    kind: LockKind,
+    tx: &Transaction,
+    transport: &BroadcastTransport,
+) -> Result<()> {
+    if !ui::is_interactive_tty() || args.yes || cli.json {
+        return Ok(());
+    }
+    let style = cli.stderr_style();
+    let review = format_broadcast_review(network, kind, tx, &transport.description(), style);
+    eprintln!("\n{review}\n");
+
+    if !ui::confirm_default_no("Broadcast this signed transaction now?", style)? {
+        return Err(RecoverError::Cancelled);
+    }
+    Ok(())
 }
 
 fn select_ledger_record_for_broadcast<'a>(
@@ -974,70 +2104,51 @@ fn select_ledger_record_for_broadcast<'a>(
         })
 }
 
-fn broadcast_tx_via_transport(
-    cli: &Cli,
-    slipstream_url: Option<&str>,
-    slipstream_api_key_env: Option<&str>,
-    network: Network,
-    kind: LockKind,
-    tx: &Transaction,
-) -> Result<(Txid, String)> {
-    let expected_txid = tx.compute_txid();
-    let (submitted, via) = match kind.family() {
-        Family::Pins => {
-            let backend = cli.build_backend(network)?;
-            backend.verify_network(network)?;
-            let txid = backend.broadcast_standard(tx)?;
-            (txid, backend.name().to_owned())
-        }
-        Family::Legacy => {
-            let relay = build_relay_if_needed(
-                cli,
-                slipstream_url,
-                slipstream_api_key_env,
-                network,
-                kind,
-                false,
-            )?
-            .ok_or_else(|| {
-                RecoverError::InvalidInput(
-                    "broadcasting a legacy-124 spend requires a Slipstream relay".to_owned(),
-                )
-            })?;
-            let txid = relay.submit_tx(tx)?;
-            (txid, format!("slipstream ({})", relay.origin()))
-        }
-    };
-    if submitted != expected_txid {
-        return Err(RecoverError::SafetyCheck(format!(
-            "broadcast transport returned txid {submitted}, expected {expected_txid}"
-        )));
-    }
-    Ok((submitted, via))
+fn label_col(style: Style, label: &str, width: usize) -> String {
+    style.bold(&format!("{label:<width$}"))
 }
 
-fn render_broadcast_output(out: &BroadcastOutput, as_json: bool) -> Result<()> {
+fn render_broadcast_output(out: &BroadcastOutput, as_json: bool, style: Style) -> Result<()> {
     if as_json {
         return print_json(out);
     }
-    println!("Network:        {}", out.network);
-    println!("Kind:           {}", out.kind);
+    println!(
+        "{}{}",
+        label_col(style, "Network:", 16),
+        style.network_badge(out.network)
+    );
+    println!("{}{}", label_col(style, "Kind:", 16), out.kind);
     if let Some(index) = out.index {
-        println!("Index:          {index}");
+        println!("{}{index}", label_col(style, "Index:", 16));
     }
     if let Some(script_hash) = &out.script_hash {
-        println!("Script hash:    {script_hash}");
+        println!("{}{script_hash}", label_col(style, "Script hash:", 16));
     }
-    println!("Broadcast txid: {}", out.txid);
-    println!("Broadcast via:  {}", out.broadcast_via);
+    println!(
+        "{}{}",
+        label_col(style, "Broadcast txid:", 16),
+        style.green_bold(&out.txid.to_string())
+    );
+    println!(
+        "{}{}",
+        label_col(style, "Broadcast via:", 16),
+        out.broadcast_via
+    );
+    if let Some(url) = ui::explorer_tx_url(out.network, &out.txid) {
+        println!("{}{}", label_col(style, "Explorer:", 16), style.cyan(&url));
+    }
     if out.ledger_updated {
-        println!("Ledger updated: YES (broadcast=true)");
+        println!(
+            "{}{}",
+            label_col(style, "Ledger updated:", 16),
+            style.green("YES (broadcast=true)")
+        );
     }
     Ok(())
 }
 
 fn announce_spend_start(
-    as_json: bool,
+    cli: &Cli,
     is_offline: bool,
     explicit_dry_run: bool,
     network: Network,
@@ -1045,7 +2156,7 @@ fn announce_spend_start(
     index: u32,
     mode: SpendMode,
 ) {
-    if as_json {
+    if cli.json || cli.quiet {
         return;
     }
     if is_offline && !explicit_dry_run {
@@ -1053,11 +2164,13 @@ fn announce_spend_start(
             "Offline mode (--offline-utxo): building and signing with zero network calls (broadcast skipped)."
         );
     }
-    eprintln!(
-        "Searching for valid PQSB spend ({}/{}/{index}, mode={mode})... Press Ctrl-C to stop and save a resumable checkpoint.",
-        network.label(),
-        kind.id(),
-    );
+    if !io::stderr().is_terminal() {
+        eprintln!(
+            "Searching for valid PQSB spend ({}/{}/{index}, mode={mode})... Press Ctrl-C to stop and save a resumable checkpoint.",
+            network.label(),
+            kind.id(),
+        );
+    }
 }
 
 fn resolve_export_script(
@@ -1260,13 +2373,13 @@ fn render_saved_offline_utxo(
         offline.index,
         chosen.txid,
         chosen.vout,
-        format_sats_btc(chosen.value),
+        ui::format_sats_btc(chosen.value),
         save_path.display()
     );
     Ok(())
 }
 
-fn build_relay_if_needed(
+pub(crate) fn build_relay_if_needed(
     cli: &Cli,
     slipstream_url: Option<&str>,
     slipstream_api_key_env: Option<&str>,
@@ -1278,15 +2391,14 @@ fn build_relay_if_needed(
         return Ok(None);
     }
 
+    if dry_run && slipstream_url.is_none() {
+        return Ok(None);
+    }
+
     let api_key = match slipstream_api_key_env {
         Some(var) => Some(read_secret_env(var, "--slipstream-api-key-env")?),
         None => None,
     };
-
-    let has_default_relay = matches!(network, Network::Mainnet | Network::Testnet4);
-    if dry_run && slipstream_url.is_none() && !has_default_relay {
-        return Ok(None);
-    }
 
     let relay = SlipstreamRelay::for_network(network, slipstream_url, api_key, cli.timeout()?)?;
     Ok(Some(relay))
@@ -1313,7 +2425,7 @@ fn read_secret_env(var_name: &str, flag_name: &str) -> Result<Zeroizing<String>>
     Ok(secret)
 }
 
-fn parse_kinds_csv(csv: &str) -> Result<Vec<LockKind>> {
+pub(crate) fn parse_kinds_csv(csv: &str) -> Result<Vec<LockKind>> {
     let mut kinds = Vec::new();
     for raw in csv.split(',') {
         let token = raw.trim();
@@ -1374,23 +2486,14 @@ fn print_json<T: Serialize>(value: &T) -> Result<()> {
     Ok(())
 }
 
-fn format_sats_btc(sats: u64) -> String {
-    let whole = sats / 100_000_000;
-    let frac = sats % 100_000_000;
-    format!("{sats} sats ({whole}.{frac:08} BTC)")
-}
-
-fn status_label(status: VaultStatus) -> &'static str {
-    match status {
-        VaultStatus::Unused => "unused",
-        VaultStatus::Funded => "funded",
-        VaultStatus::FundedMultiUtxo => "funded_multi_utxo",
-        VaultStatus::Burned => "burned",
-        VaultStatus::BurnedWithDust => "burned_with_dust",
-    }
-}
-
-fn render_scan_report(report: &ScanReport, as_json: bool) -> Result<()> {
+pub(crate) fn render_scan_report_styled(
+    report: &ScanReport,
+    as_json: bool,
+    quiet: bool,
+    style: Style,
+    watch_file: Option<&Path>,
+    show_next_steps: bool,
+) -> Result<()> {
     if as_json {
         return print_json(report);
     }
@@ -1402,23 +2505,23 @@ fn render_scan_report(report: &ScanReport, as_json: bool) -> Result<()> {
 
     println!(
         "Network: {}  |  Backend: {}  |  Vaults checked: {}  |  Total balance: {}",
-        report.network,
+        style.network_badge(report.network),
         report.backend,
-        report.vaults_checked,
-        format_sats_btc(total_sats)
+        ui::format_sats_commas(u64::try_from(report.vaults_checked).unwrap_or(u64::MAX)),
+        style.bold(&ui::format_sats_btc(total_sats)),
     );
 
     if report.vaults.is_empty() {
-        println!("No active or burned vaults found.");
+        println!("{}", style.dim("No active or burned vaults found."));
         return Ok(());
     }
 
     println!();
     println!(
-        "{:<12}  {:>6}  {:<17}  {:>14}  {:>5}  {:>5}  {:<64}  Warnings",
+        "{:<12}  {:>6}  {:<11}  {:>15}  {:>5}  {:>5}  {:<64}  Warnings",
         "Kind", "Index", "Status", "Balance sats", "UTXOs", "Spent", "Address / ScriptHash",
     );
-    println!("{}", "-".repeat(140));
+    println!("{}", style.dim(&"-".repeat(138)));
 
     for vault in &report.vaults {
         let target = vault
@@ -1426,109 +2529,270 @@ fn render_scan_report(report: &ScanReport, as_json: bool) -> Result<()> {
             .as_deref()
             .unwrap_or(vault.script_hash.as_str());
         let warn_col = if vault.warnings.is_empty() {
-            "-".to_owned()
+            style.dim("-")
         } else {
-            format!("{} warning(s)", vault.warnings.len())
+            style.yellow(&format!("{} warning(s)", vault.warnings.len()))
         };
         println!(
-            "{:<12}  {:>6}  {:<17}  {:>14}  {:>5}  {:>5}  {:<64}  {}",
+            "{:<12}  {:>6}  {}  {:>15}  {:>5}  {:>5}  {:<64}  {}",
             vault.kind.id(),
             vault.index,
-            status_label(vault.status),
-            vault.balance_sats,
+            style.status_badge_padded(vault.status, 11),
+            ui::format_sats_commas(vault.balance_sats),
             vault.utxos.len(),
             vault.spent_txo_count,
             target,
-            warn_col
+            warn_col,
         );
     }
 
     let any_warnings = report.vaults.iter().any(|v| !v.warnings.is_empty());
     if any_warnings {
         println!();
-        println!("Warnings:");
+        println!("{}", style.yellow_bold("Warnings:"));
         for vault in &report.vaults {
             for warning in &vault.warnings {
-                println!("  - {} #{}: {warning}", vault.kind.id(), vault.index);
+                println!(
+                    "  - {} #{}: {}",
+                    style.bold(vault.kind.id()),
+                    vault.index,
+                    style.yellow(warning),
+                );
             }
         }
+    }
+
+    if show_next_steps && !quiet {
+        print_scan_next_steps(report, watch_file, style);
     }
 
     Ok(())
 }
 
-fn print_derived_vault(info: &DerivedVaultInfo) {
-    println!("Network:      {}", info.network);
-    println!("Kind:         {}", info.kind);
-    println!("Index:        {}", info.index);
-    println!("Label:        {}", info.label);
+fn print_scan_next_steps(report: &ScanReport, watch_file: Option<&Path>, style: Style) {
+    let funded: Vec<_> = report
+        .vaults
+        .iter()
+        .filter(|v| v.status == VaultStatus::Funded)
+        .collect();
+    if funded.is_empty() {
+        return;
+    }
+
+    println!();
+    println!("{}", style.white_bold("Next steps:"));
+    let net = report.network.label();
+    if let Some(watch_path) = watch_file {
+        let quoted_watch = ui::shell_quote_path(watch_path);
+        for vault in funded {
+            println!(
+                "  pqsb-recover --network {net} spend --watch-file {quoted_watch} --kind {} --index {} --save-offline-utxo utxo.json",
+                vault.kind.id(),
+                vault.index,
+            );
+        }
+        println!(
+            "  {}",
+            style.dim(
+                "Transfer utxo.json to the air-gapped machine, then sign with `pqsb-recover spend --offline-utxo utxo.json ...`."
+            )
+        );
+    } else {
+        let mut saw_legacy = false;
+        for vault in funded {
+            if vault.kind == LockKind::Legacy124 {
+                saw_legacy = true;
+            }
+            println!(
+                "  pqsb-recover --network {net} spend --kind {} --index {} --to <YOUR_ADDRESS>",
+                vault.kind.id(),
+                vault.index,
+            );
+        }
+        if saw_legacy {
+            println!(
+                "  {}",
+                style.dim(
+                    "Tip: legacy-124 is a nonstandard bare script (uses MARA Slipstream relay; pass --dry-run to export raw tx hex without broadcasting)."
+                )
+            );
+        }
+    }
+}
+
+fn print_derived_vault(info: &DerivedVaultInfo, master_fingerprint: &str, style: Style) {
+    println!(
+        "{}{}",
+        label_col(style, "Seed fingerprint:", 18),
+        style.cyan_bold(master_fingerprint)
+    );
+    println!(
+        "{}{}",
+        label_col(style, "Network:", 18),
+        style.network_badge(info.network)
+    );
+    println!("{}{}", label_col(style, "Kind:", 18), info.kind);
+    println!("{}{}", label_col(style, "Index:", 18), info.index);
+    println!("{}{}", label_col(style, "Label:", 18), info.label);
     if let Some(addr) = &info.address {
-        println!("Address:      {addr}");
+        println!("{}{}", label_col(style, "Address:", 18), style.cyan(addr));
     } else {
-        println!("Address:      (bare legacy script; no standard Bitcoin address)");
+        println!(
+            "{}{}",
+            label_col(style, "Address:", 18),
+            style.dim("(bare legacy script; no standard Bitcoin address)")
+        );
     }
-    println!("Script bytes: {}", info.script_bytes);
-    println!("Script hash:  {}", info.script_hash);
+    println!(
+        "{}{} bytes",
+        label_col(style, "Script bytes:", 18),
+        ui::format_sats_commas(u64::try_from(info.script_bytes).unwrap_or(u64::MAX)),
+    );
+    println!(
+        "{}{}",
+        label_col(style, "Script hash:", 18),
+        info.script_hash
+    );
     let cert_status = if info.lean_cert_verified {
-        "verified (exact Lean byte-certificate match)"
+        format!(
+            "{} (exact Lean byte-certificate match)",
+            style.green_bold("VERIFIED")
+        )
     } else {
-        "n/a (kind has no Lean script certificate)"
+        style.dim("n/a (kind has no Lean script certificate)")
     };
-    println!("Lean cert:    {cert_status}");
+    println!("{}{cert_status}", label_col(style, "Lean cert:", 18));
 }
 
-fn print_verified_tx(report: &VerifiedTxReport) {
-    println!("Verified:   {}", if report.verified { "YES" } else { "NO" });
-    println!("Network:    {}", report.network);
-    println!("Kind:       {}", report.kind);
-    println!("Index:      {}", report.index);
-    println!("Txid:       {}", report.txid);
-    println!("Vsize:      {} vB", report.vsize);
-    println!("Fee:        {}", format_sats_btc(report.fee_sats));
-    println!("Spend mode: {}", report.spend_mode);
+fn print_verified_tx(report: &VerifiedTxReport, style: Style) {
+    let verified = if report.verified {
+        style.green_bold("YES")
+    } else {
+        style.red_bold("NO")
+    };
+    println!("{}{verified}", label_col(style, "Verified:", 12));
+    println!(
+        "{}{}",
+        label_col(style, "Network:", 12),
+        style.network_badge(report.network)
+    );
+    println!("{}{}", label_col(style, "Kind:", 12), report.kind);
+    println!("{}{}", label_col(style, "Index:", 12), report.index);
+    println!("{}{}", label_col(style, "Txid:", 12), report.txid);
+    println!(
+        "{}{} vB",
+        label_col(style, "Vsize:", 12),
+        ui::format_sats_commas(report.vsize)
+    );
+    println!(
+        "{}{}",
+        label_col(style, "Fee:", 12),
+        ui::format_sats_btc(report.fee_sats)
+    );
+    println!(
+        "{}{}",
+        label_col(style, "Spend mode:", 12),
+        report.spend_mode
+    );
 }
 
-fn print_spend_result(result: &SpendResult) {
+pub(crate) fn print_spend_result_styled(result: &SpendResult, style: Style) {
     println!(
-        "Vault:         {}/{}/{}",
-        result.network, result.kind, result.index
+        "{}{} / {} #{}",
+        label_col(style, "Vault:", 15),
+        style.network_badge(result.network),
+        style.bold(result.kind.id()),
+        result.index,
     );
     println!(
-        "Funding UTXO:  {}:{}",
-        result.funding_txid, result.funding_vout
+        "{}{}:{}",
+        label_col(style, "Funding UTXO:", 15),
+        result.funding_txid,
+        result.funding_vout,
     );
-    println!("Input:         {}", format_sats_btc(result.input_sats));
-    println!("Output:        {}", format_sats_btc(result.output_sats));
+    println!(
+        "{}{}",
+        label_col(style, "Input:", 15),
+        ui::format_sats_btc(result.input_sats)
+    );
+    println!(
+        "{}{}",
+        label_col(style, "Output:", 15),
+        style.green_bold(&ui::format_sats_btc(result.output_sats))
+    );
     if result.change_sats > 0 {
-        println!("Change:        {}", format_sats_btc(result.change_sats));
+        println!(
+            "{}{}",
+            label_col(style, "Change:", 15),
+            ui::format_sats_btc(result.change_sats)
+        );
     }
-    println!("Fee:           {}", format_sats_btc(result.fee_sats));
-    println!("Vsize:         {} vB", result.vsize);
-    println!("Spend mode:    {}", result.spend_mode);
     println!(
-        "Search:        {} tries in {} ms",
-        result.tries, result.elapsed_ms
+        "{}{}",
+        label_col(style, "Fee:", 15),
+        style.yellow(&ui::format_sats_btc(result.fee_sats))
     );
-    println!("Spend txid:    {}", result.txid);
+    println!(
+        "{}{} vB",
+        label_col(style, "Vsize:", 15),
+        ui::format_sats_commas(result.vsize)
+    );
+    println!(
+        "{}{}",
+        label_col(style, "Spend mode:", 15),
+        result.spend_mode
+    );
+
+    let dur = ui::format_duration(result.elapsed_ms / 1_000);
+    let timing = if result.elapsed_ms < 1_000 {
+        format!("{dur} ({} ms)", result.elapsed_ms)
+    } else {
+        dur
+    };
+    println!(
+        "{}{} tries in {timing}",
+        label_col(style, "Search:", 15),
+        ui::format_sats_commas(result.tries),
+    );
+    println!(
+        "{}{}",
+        label_col(style, "Spend txid:", 15),
+        style.white_bold(&result.txid.to_string()),
+    );
+
     if result.broadcast {
         let via = result.broadcast_via.as_deref().unwrap_or("unknown");
-        println!("Broadcast:     YES (via {via})");
+        println!(
+            "{}{}",
+            label_col(style, "Broadcast:", 15),
+            style.green_bold(&format!("YES (via {via})"))
+        );
+        if let Some(url) = ui::explorer_tx_url(result.network, &result.txid) {
+            println!("{}{}", label_col(style, "Explorer:", 15), style.cyan(&url));
+        }
     } else {
-        println!("Broadcast:     NO (dry-run / offline — raw transaction printed below)");
+        println!(
+            "{}{}",
+            label_col(style, "Broadcast:", 15),
+            style.yellow_bold("NO (dry-run / offline — raw transaction printed below)")
+        );
     }
+
     if !result.warnings.is_empty() {
-        println!("Warnings:");
+        println!("{}", style.yellow_bold("Warnings:"));
         for warning in &result.warnings {
-            println!("  - {warning}");
+            println!("  - {}", style.yellow(warning));
         }
     }
     println!();
-    println!("Raw tx hex:");
+    println!("{}", style.bold("Raw tx hex:"));
     println!("{}", result.raw_tx_hex);
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::ledger::RedactedSecret;
+
     use super::*;
 
     #[test]
@@ -1546,5 +2810,234 @@ mod tests {
             default_spend_mode(Some(SpendModeArg::TwoLevel)),
             SpendMode::TwoLevel
         );
+    }
+
+    #[test]
+    fn status_report_never_serializes_secret_search_seed_or_raw_tx() -> Result<()> {
+        let mut ledger = LocalLedger::ephemeral();
+        let secret_seed = "deadbeefcafebabedeadbeefcafebabedeadbeefcafebabedeadbeefcafebabe";
+        let cp_hex = "aabbccddeeff00112233445566778899";
+        let raw_tx_sentinel = "02000000deadbeef00000000";
+
+        ledger.record_spent(SpentVaultRecord {
+            network: "regtest".to_owned(),
+            kind: "tags-80".to_owned(),
+            index: 0,
+            script_hash: "11".repeat(32),
+            funding_txid: "22".repeat(32),
+            funding_vout: 0,
+            spend_txid: "33".repeat(32),
+            spend_mode: "fresh".to_owned(),
+            raw_tx_hex: raw_tx_sentinel.to_owned(),
+            broadcast: false,
+            recorded_at_unix: 1_700_000_000,
+        })?;
+
+        ledger.save_checkpoint(SearchCheckpointRecord {
+            network: "regtest".to_owned(),
+            kind: "pins-80".to_owned(),
+            index: 2,
+            script_hash: "44".repeat(32),
+            funding_txid: "55".repeat(32),
+            funding_vout: 1,
+            destination: "bcrt1qexample0000000000000000000000000000000".to_owned(),
+            change_address: None,
+            amount_sats: 100_000,
+            fee_sats: 2_500,
+            spend_mode: "fresh".to_owned(),
+            search_seed_hex: RedactedSecret::new(secret_seed.to_owned()),
+            checkpoint_hex: cp_hex.to_owned(),
+            tries: 42_000,
+            updated_at_unix: 1_700_000_123,
+        })?;
+
+        let report = build_status_report(&ledger, None);
+        assert_eq!(report.spent_count, 1);
+        assert_eq!(report.unbroadcast_count, 1);
+        assert_eq!(report.checkpoint_count, 1);
+
+        let json = serde_json::to_string_pretty(&report)?;
+        assert!(!json.contains(secret_seed));
+        assert!(!json.contains("search_seed_hex"));
+        assert!(!json.contains(cp_hex));
+        assert!(!json.contains("checkpoint_hex"));
+        assert!(!json.contains(raw_tx_sentinel));
+        assert!(!json.contains("raw_tx_hex"));
+        assert!(json.contains("\"has_raw_tx\": true"));
+
+        let filtered = build_status_report(&ledger, Some(Network::Mainnet));
+        assert_eq!(filtered.spent_count, 0);
+        assert_eq!(filtered.checkpoint_count, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn cli_parses_new_subcommands_aliases_and_global_flags() {
+        let none_cmd = Cli::try_parse_from(["pqsb-recover", "--color", "never", "-q"]);
+        assert!(none_cmd.is_ok());
+        if let Ok(parsed) = none_cmd {
+            assert!(parsed.command.is_none());
+            assert_eq!(parsed.color, ColorArg::Never);
+            assert!(parsed.quiet);
+        }
+
+        let wizard_alias = Cli::try_parse_from(["pqsb-recover", "wizard", "--dry-run"]);
+        assert!(
+            matches!(wizard_alias, Ok(Cli { command: Some(Command::Recover(a)), .. }) if a.dry_run)
+        );
+
+        let ledger_alias = Cli::try_parse_from(["pqsb-recover", "ledger"]);
+        assert!(matches!(
+            ledger_alias,
+            Ok(Cli {
+                command: Some(Command::Status(_)),
+                ..
+            })
+        ));
+
+        let doctor_offline = Cli::try_parse_from(["pqsb-recover", "doctor", "--offline"]);
+        assert!(
+            matches!(doctor_offline, Ok(Cli { command: Some(Command::Doctor(a)), .. }) if a.offline)
+        );
+
+        let spend_yes = Cli::try_parse_from([
+            "pqsb-recover",
+            "spend",
+            "--kind",
+            "tags-80",
+            "--index",
+            "0",
+            "--to",
+            "bc1qexample",
+            "-y",
+        ]);
+        assert!(matches!(spend_yes, Ok(Cli { command: Some(Command::Spend(a)), .. }) if a.yes));
+
+        let bcast_yes = Cli::try_parse_from([
+            "pqsb-recover",
+            "broadcast",
+            "--kind",
+            "tags-80",
+            "--raw-tx",
+            "00",
+            "-y",
+        ]);
+        assert!(matches!(bcast_yes, Ok(Cli { command: Some(Command::Broadcast(a)), .. }) if a.yes));
+    }
+
+    #[test]
+    fn doctor_lean_certificates_pass() {
+        let check = check_lean_certificates(Network::Mainnet);
+        assert_eq!(check.status, CheckStatus::Pass);
+        assert!(check.detail.contains("tags-80"));
+        assert!(check.detail.contains("pins-80"));
+    }
+
+    #[test]
+    fn build_relay_if_needed_skips_slipstream_on_legacy_dry_run_without_url() -> Result<()> {
+        let cli = Cli::try_parse_from(["pqsb-recover", "doctor", "--offline"])
+            .map_err(|e| RecoverError::InvalidInput(e.to_string()))?;
+
+        assert!(build_relay_if_needed(
+            &cli,
+            None,
+            None,
+            Network::Mainnet,
+            LockKind::Legacy124,
+            true
+        )?
+        .is_none());
+        assert!(build_relay_if_needed(
+            &cli,
+            None,
+            None,
+            Network::Testnet4,
+            LockKind::Legacy124,
+            true
+        )?
+        .is_none());
+        assert!(build_relay_if_needed(
+            &cli,
+            None,
+            None,
+            Network::Signet,
+            LockKind::Legacy124,
+            true
+        )?
+        .is_none());
+        assert!(build_relay_if_needed(
+            &cli,
+            None,
+            None,
+            Network::Regtest,
+            LockKind::Legacy124,
+            true
+        )?
+        .is_none());
+
+        assert!(build_relay_if_needed(
+            &cli,
+            Some("http://127.0.0.1:9999"),
+            None,
+            Network::Regtest,
+            LockKind::Legacy124,
+            true,
+        )?
+        .is_some());
+        assert!(build_relay_if_needed(
+            &cli,
+            None,
+            None,
+            Network::Mainnet,
+            LockKind::Legacy124,
+            false
+        )?
+        .is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn format_broadcast_review_decodes_outputs_and_separates_op_return() -> Result<()> {
+        use bitcoin::absolute::LockTime;
+        use bitcoin::script::PushBytesBuf;
+        use bitcoin::transaction::Version;
+        use bitcoin::{Amount, CompressedPublicKey, PublicKey, ScriptBuf, TxOut};
+
+        let secp = bitcoin::secp256k1::Secp256k1::new();
+        let sk = bitcoin::secp256k1::SecretKey::from_slice(&[0x33u8; 32])
+            .map_err(|e| RecoverError::InvalidInput(e.to_string()))?;
+        let cpk = CompressedPublicKey::try_from(PublicKey::new(sk.public_key(&secp)))
+            .map_err(|e| RecoverError::InvalidInput(e.to_string()))?;
+        let dest_addr = Address::p2wpkh(&cpk, bitcoin::Network::Regtest);
+
+        let mut push = PushBytesBuf::new();
+        push.extend_from_slice(&[0xaa; 32])
+            .map_err(|e| RecoverError::InvalidInput(e.to_string()))?;
+        let op_return = ScriptBuf::new_op_return(&push);
+
+        let tx = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: Vec::new(),
+            output: vec![
+                TxOut {
+                    value: Amount::from_sat(250_000),
+                    script_pubkey: dest_addr.script_pubkey(),
+                },
+                TxOut {
+                    value: Amount::ZERO,
+                    script_pubkey: op_return,
+                },
+            ],
+        };
+
+        let plain = Style::for_stderr(ColorChoice::Never);
+        let rendered =
+            format_broadcast_review(Network::Regtest, LockKind::Tags80, &tx, "Esplora", plain);
+        assert!(rendered
+            .contains("1 payment (0.00250000 BTC (250,000 sats)) (+ 1 OP_RETURN nonce output)"));
+        assert!(rendered.contains(&dest_addr.to_string()));
+        assert!(rendered.contains("Transport: Esplora"));
+        Ok(())
     }
 }

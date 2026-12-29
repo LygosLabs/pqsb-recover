@@ -4,9 +4,11 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use clap::Parser as _;
 use lygos_qsb::search::Control;
-use pqsb_recover::cli;
+use pqsb_recover::cli::{self, Cli};
 use pqsb_recover::error::RecoverError;
+use pqsb_recover::ui;
 
 fn main() -> ExitCode {
     let control = Arc::new(Control::new());
@@ -34,20 +36,27 @@ fn main() -> ExitCode {
         eprintln!("Warning: could not install Ctrl-C handler: {err}");
     }
 
-    match cli::run(&control, &search_active) {
+    let cli = Cli::parse();
+    let stderr_style = cli.stderr_style();
+
+    match cli::dispatch(&cli, &control, &search_active) {
         Ok(()) => ExitCode::SUCCESS,
         Err(RecoverError::Cancelled) => {
-            eprintln!("Operation cancelled.");
+            eprintln!("{}", stderr_style.yellow("Operation cancelled."));
             ExitCode::from(130)
         }
         Err(RecoverError::SearchCancelled { tries }) => {
             eprintln!(
-                "Search paused after {tries} tries; checkpoint saved. Re-run the exact same command to resume."
+                "{}",
+                stderr_style.yellow(&format!(
+                    "Search paused after {} tries; checkpoint saved. Re-run the exact same command to resume.",
+                    ui::format_sats_commas(tries),
+                ))
             );
             ExitCode::from(130)
         }
         Err(err) => {
-            eprintln!("Error: {err}");
+            eprintln!("{} {err}", stderr_style.red_bold("Error:"));
             ExitCode::FAILURE
         }
     }
