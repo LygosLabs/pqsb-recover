@@ -87,6 +87,48 @@ jobs:
             exit 1
           fi
 
+  linux-musl:
+    name: Linux Static musl Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-musl
+
+      - name: Install Linux musl toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: Build static musl release binary
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: cargo build --release --locked --bin pqsb-recover --target x86_64-unknown-linux-musl
+
+      - name: Verify static musl binary (zero dynamic dependencies)
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="target/x86_64-unknown-linux-musl/release/pqsb-recover"
+          FILE_OUT="$(file "$BIN")"
+          echo "$FILE_OUT"
+          if ! printf '%s\n' "$FILE_OUT" | grep -Eq "statically linked|static-pie linked"; then
+            echo "error: musl binary must be statically linked" >&2
+            ldd "$BIN" 2>&1 || true
+            exit 1
+          fi
+          "$BIN" --version
+          "$BIN" doctor --offline --no-state
+
   windows:
     name: Windows Vulkan Build, Clippy & Tests
     runs-on: windows-latest

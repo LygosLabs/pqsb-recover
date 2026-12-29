@@ -45,7 +45,7 @@ cargo build --release --features vulkan
 The release binary is written to `./target/release/pqsb-recover`. Run `./target/release/pqsb-recover --help` or `./target/release/pqsb-recover <subcommand> --help` for the full flag reference.
 
 > [!TIP]
-> Pre-built release binaries and `SHA256SUMS.txt` checksums are published on the [GitHub Releases](https://github.com/LygosLabs/pqsb-recover/releases) page for Linux (`x86_64`, `aarch64`, with Vulkan GPU support), macOS (`aarch64`, `x86_64`, with Metal GPU support), and Windows (`x86_64`, with Vulkan GPU support). Linux and Windows release binaries load `libvulkan.so.1` / `vulkan-1.dll` dynamically at runtime and fall back automatically to CPU-only signing on machines without a Vulkan driver. Always verify SHA-256 checksums before running downloaded binaries, or build from source.
+> Pre-built release binaries, `SHA256SUMS.txt` checksums, and cryptographic GitHub Build Provenance Attestations are published on the [GitHub Releases](https://github.com/LygosLabs/pqsb-recover/releases) page for Linux (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` with Vulkan GPU support, plus a fully static zero-dependency `x86_64-unknown-linux-musl` binary for **Tails 6.x** and Linux Live USBs), macOS (`aarch64`, `x86_64`, with Metal GPU support), and Windows (`x86_64`, with Vulkan GPU support). Linux (`gnu`) and Windows release binaries load `libvulkan.so.1` / `vulkan-1.dll` dynamically at runtime and fall back automatically to CPU-only signing on machines without a Vulkan driver. Always verify both SHA-256 checksums (`sha256sum -c --ignore-missing SHA256SUMS.txt`) and build provenance (`gh attestation verify <archive> --repo LygosLabs/pqsb-recover`) before running downloaded binaries, or build from source.
 
 ### Option 1: Guided Interactive Recovery Wizard (recommended)
 
@@ -184,15 +184,15 @@ Both Standard and Enhanced vaults are fully self-custodial — your BIP-39 seed 
 
 | Command | Purpose |
 | --- | --- |
-| `recover` (alias: `wizard`) | Guided interactive recovery wizard (default when running `pqsb-recover` in an interactive terminal with no subcommand): one-time seed entry with BIP-32 fingerprint check, multi-kind scan, fee/vault picker, framed Transaction Review Card, live grinding progress, and broadcast |
+| `recover` (alias: `wizard`) | Guided interactive recovery wizard (default when running `pqsb-recover` in an interactive terminal with no subcommand): one-time seed entry with BIP-32 fingerprint check, multi-kind scan, fee/vault picker, framed Transaction Review Card, live grinding progress, and broadcast. Pass `--offline-utxo <PATH> [--out signed.json] [--qr]` to run in guided air-gapped offline mode with zero network calls |
 | `scan` | Automatically discover vaults across all four kinds (`tags-80`, `pins-80`, `mpins-80-dev`, `legacy-124`) from your seed and check burn status |
-| `spend` | Grind (defaults to `--mode fresh` across all kinds; pass `--mode two-level` for ~2× faster SegWit spends), confirm via Transaction Review Card on TTYs (or pass `--yes`), verify (consensus + policy gate), record in local burn ledger, and broadcast (or `--dry-run` export) a vault spend |
-| `broadcast` | Broadcast an already-signed raw transaction (`--kind <kind> --raw-tx <HEX_OR_FILE>`, seedless) or rebroadcast a previously signed vault spend stored in `~/.pqsb-recover/state.json` (`--kind`, `--index`, `--script-hash`) without ever re-grinding a second witness (pass `--yes` to skip TTY confirmation) |
+| `spend` | Grind (defaults to `--mode fresh` across all kinds; pass `--mode two-level` for ~2× faster SegWit spends), confirm via Transaction Review Card on TTYs (or pass `--yes`), verify (consensus + policy gate), record in local burn ledger, and broadcast (or `--dry-run` / `--offline-utxo`). Pass `--out <PATH>` to save a SHA-256-verified `SignedSpendFile` JSON (or `.hex`/`.txt` raw hex) and `--qr` to render an animated BBQr (`B$2T`) terminal QR code scannable by Sparrow Wallet or Nunchuk |
+| `broadcast` | Seedless transaction broadcast: send one or more SHA-256-verified signed spends from `--file <PATH>` (`SignedSpendFile` JSON, routing SegWit via Esplora/RPC and `legacy-124` via Slipstream automatically), send raw hex (`--kind <kind> --raw-tx <HEX_OR_FILE>`), or rebroadcast a previously signed vault spend stored in `~/.pqsb-recover/state.json` (`--kind`, `--index`, `--script-hash`) without ever re-grinding (pass `--yes` to skip TTY confirmation) |
 | `status` (alias: `ledger`) | Inspect local burn ledger (`~/.pqsb-recover/state.json`), unbroadcast signed spends (with exact rebroadcast commands), paused `Ctrl-C` checkpoints, and file permissions without entering a seed phrase (redacts checkpoint search seeds and raw tx hex in both human and `--json` output) |
 | `doctor` | Run self-diagnostics verifying CPU SHA-256 hardware acceleration, Lean byte-certificates (`tags-80`, `pins-80`), local ledger permissions, and chain backend genesis/fees. Pass `--offline` on air-gapped machines to skip all network checks |
-| `export-watch` | Export a public-only watch bundle (`WatchBundle` JSON, zero secrets) on an air-gapped machine |
-| `scan-watch` | Scan a watch-only bundle on an online machine with no seed present |
-| `derive` | Derive and display public details (`Seed fingerprint`, `address`, `scriptPubKey`, `script_hash`, Lean verification status) for a specific `(network, kind, index)` |
+| `export-watch` | Export a public-only watch bundle (`WatchBundle` JSON, zero secrets, written atomically with SHA-256 checksum) on an air-gapped machine |
+| `scan-watch` | Scan a watch-only bundle on an online machine with no seed present; pass `--export-utxos <PATH>` for one-pass batch export of all spendable single-UTXO funding transactions + live fee snapshot (`1b`/`3b`/`6b`) into an `OfflineUtxoBundle` JSON |
+| `derive` | Derive and display public details (`Seed fingerprint`, `address`, `scriptPubKey`, `script_hash`, Lean verification status) for a specific `(network, kind, index)`; pass `--qr` to render a Unicode terminal QR code for the derived vault address |
 | `verify-tx` | Independently verify a raw PQSB spend transaction against its funding transaction and seed-derived lock script using the pure-Rust consensus/policy gate (**offline-only** in air-gapped recovery — requires your mnemonic) |
 
 Global flags such as `--network`, `--esplora`, `--rpc-url`, `--state-file`, `--no-state`, `--seed-stdin`, `--seed-file`, `--no-passphrase`, `--no-gpu`, `--json`, `--color <auto|always|never>`, `--quiet` (`-q`), and `--timeout-secs` can be passed before or after any subcommand. `NO_COLOR` (non-empty) disables ANSI colors in `--color auto` mode.
@@ -237,80 +237,86 @@ Mnemonics and optional BIP-39 passphrases are **never** accepted as CLI flags or
 
 ## Air-Gapped Recovery
 
-To recover funds without ever putting your BIP-39 mnemonic on an internet-connected machine, split the workflow between an **offline** machine (holding your seed) and an **online** machine (talking to Bitcoin):
+> [!IMPORTANT]
+> **Full Tails & Live-USB Runbook:** See [`docs/airgap-tails.md`](docs/airgap-tails.md) for the complete step-by-step operational guide covering Tails 6.x setup, static `x86_64-unknown-linux-musl` binary verification, dedicated offline burn-ledger USB setup, and post-recovery hygiene.
 
-### Step 1 (Offline): Verify the air-gapped environment & export a public-only watch bundle
-
-First, optionally verify your air-gapped binary, CPU SHA-256 hardware acceleration, exact Lean byte-certificates (`tags-80`, `pins-80`), and local ledger permissions with **zero network calls**:
-
-```bash
-# On the air-gapped machine — makes zero network calls
-pqsb-recover doctor --offline
-```
-
-Then export your public-only watch bundle:
+To recover funds without ever putting your BIP-39 mnemonic on an internet-connected machine, use the static `x86_64-unknown-linux-musl` release binary (zero shared-library / `glibc` dependencies — runs directly on Tails 6.x, Debian, Ubuntu, and Alpine Live USBs) and verify its checksum and GitHub Build Provenance Attestation on your online machine before transferring it:
 
 ```bash
-# On the air-gapped machine — prompts for your mnemonic (hidden)
-pqsb-recover export-watch \
-  --network mainnet \
-  --out watch-bundle.json
+sha256sum -c --ignore-missing SHA256SUMS.txt
+gh attestation verify pqsb-recover-v0.4.0-x86_64-unknown-linux-musl.tar.gz \
+  --repo LygosLabs/pqsb-recover
 ```
 
-`watch-bundle.json` contains **only public data** (`kind`, `index`, `address`, `script_pubkey_hex`, `script_hash`) — zero seeds, private keys, or scalars. Copy it to the online machine.
+> [!CAUTION]
+> **Stateless Live USBs (Tails):** RAM-only environments wipe `~/.pqsb-recover/state.json` on reboot. Always pass `--state-file /path/to/offline-usb/pqsb-state.json` pointing to a **dedicated offline-only encrypted USB** on every offline command so one-time PQSB burn records survive reboots.
 
-### Step 2 (Online): Scan for funded vaults
+### The Streamlined 3-Pass Air-Gapped Flow
+
+#### Pass 1 (Offline): Run offline diagnostics & export a public-only watch bundle
+
+```bash
+# On the air-gapped machine — zero network calls
+pqsb-recover doctor --offline --state-file /path/to/offline-usb/pqsb-state.json
+
+# Export public-only watch descriptors (prompts for your mnemonic, hidden; prints SHA-256)
+pqsb-recover --network mainnet export-watch \
+  --count 20 \
+  --out watch.json
+```
+
+`watch.json` contains **only public data** (`kind`, `index`, `address`, `script_pubkey_hex`, `script_hash`) — zero seeds, private keys, or scalars. Copy `watch.json` to the online machine.
+
+#### Pass 2 (Online, Seedless): One-pass scan, UTXO & fee snapshot export
 
 ```bash
 # On the online machine — no seed required
-pqsb-recover scan-watch \
-  --watch-file watch-bundle.json
+pqsb-recover --network mainnet scan-watch \
+  --watch-file watch.json \
+  --export-utxos utxos.json
 ```
 
-Note the `kind` and `index` of any `funded` vault (and confirm `spent_txo_count == 0`).
+`--export-utxos` scans every descriptor, verifies and fetches the full funding transaction for every spendable single-UTXO vault (`spent_txo_count == 0`), snapshots live `1b` / `3b` / `6b` sat/vB fee tiers, writes `utxos.json` (`OfflineUtxoBundle`) atomically, and prints its SHA-256 checksum. *(Single-vault `spend --watch-file watch.json --kind <kind> --index <n> --save-offline-utxo utxo.json` remains supported as well.)* Copy `utxos.json` to the air-gapped machine and confirm its SHA-256 checksum matches before signing.
 
-### Step 3 (Online): Export the funding UTXO payload
+#### Pass 3 (Offline): Verify, sign, and output verified JSON and/or BBQr (`B$2T`) QR
+
+**Option A — Guided Offline Recovery Wizard (recommended for one or multiple vaults):**
 
 ```bash
-# On the online machine — no seed required when passing --watch-file
-pqsb-recover spend \
-  --network mainnet \
-  --watch-file watch-bundle.json \
-  --kind tags-80 \
-  --index 0 \
-  --save-offline-utxo utxo.json
+# On the air-gapped machine — enters seed once, verifies every funding tx & Lean cert, zero network calls
+pqsb-recover --state-file /path/to/offline-usb/pqsb-state.json \
+  recover \
+  --offline-utxo utxos.json \
+  --out signed.json
 ```
 
-`utxo.json` contains only public chain data (`network`, `kind`, `index`, `funding_tx_hex`, `funding_vout`, `spent_txo_count`, and whether prior spend history was verified). Copy `utxo.json` to the air-gapped machine.
-
-### Step 4 (Offline): Sign and locally verify the spend
-
-If you did not run it in Step 1, you can run `pqsb-recover doctor --offline` on the air-gapped machine before signing to confirm Lean script certificates, CPU SHA-256 acceleration, and ledger `0600` permissions with zero network traffic.
+**Option B — Scriptable `spend` with `--out` and optional zero-USB `--qr`:**
 
 ```bash
-# On the air-gapped machine — prompts for your mnemonic (hidden); pass --fee-rate or --fee-sats
-pqsb-recover spend \
-  --network mainnet \
+# Accepts either a single OfflineUtxoFile or a batch OfflineUtxoBundle JSON
+pqsb-recover --state-file /path/to/offline-usb/pqsb-state.json \
+  spend \
+  --offline-utxo utxos.json \
   --kind tags-80 \
   --index 0 \
-  --offline-utxo utxo.json \
   --to bc1q<destination-address> \
-  --fee-rate 5 \
-  --dry-run
+  --fee-rate 10 \
+  --out signed.json \
+  --qr
 ```
 
-Offline `spend` verifies:
-1. `spent_txo_count == 0` and verified history from `utxo.json` (if `utxo.json` was exported via Bitcoin Core `--rpc-url` / `scantxoutset`, offline `spend` fails closed unless you explicitly pass `--allow-unknown-history` after confirming the vault was never spent), plus no existing burn record for `(network, kind, index, script_hash)` in the offline machine's `~/.pqsb-recover/state.json`.
-2. The funding transaction's computed txid and output `scriptPubKey` match the lock derived from your seed.
-3. The assembled spend passes the full pure-Rust consensus and policy gate before anything is emitted.
-4. The vault is durably recorded as burned in local `~/.pqsb-recover/state.json`.
+Offline signing (`recover --offline-utxo` and `spend --offline-utxo`) verifies:
+1. `spent_txo_count == 0` and verified history (`history_known == true`; exports from Bitcoin Core `--rpc-url` / `scantxoutset` fail closed unless explicitly overridden with `--allow-unknown-history` or confirmed interactively in the wizard), plus no existing burn record for `(network, kind, index, script_hash)` in the offline burn ledger.
+2. Every funding transaction's computed txid and output `scriptPubKey` match the lock derived from your seed (and Lean byte-certificates pass for `tags-80`/`pins-80`).
+3. Every assembled spend passes the full pure-Rust consensus and policy gate before anything is emitted or saved.
+4. Every signed vault is durably recorded as burned in the offline ledger, and `signed.json` (`SignedSpendFile`, carrying per-transaction `raw_tx_sha256` and `txid`) is written atomically (`fsync` + rename) with its file SHA-256 checksum printed.
+5. Passing `--qr` renders an animated **BBQr v1 (`B$2T`)** terminal QR code directly in pure Rust (scannable by **Sparrow Wallet** and **Nunchuk** with zero USB transfer back). You can also render a terminal QR code for any derived deposit address via `pqsb-recover derive --kind tags-80 --index 0 --qr`.
 
-Optionally double-check the signed transaction **on the offline machine** with `pqsb-recover verify-tx`:
+Optionally double-check any raw transaction **exclusively on the offline machine** with `pqsb-recover verify-tx`:
 
 ```bash
 # On the air-gapped machine ONLY — prompts for your mnemonic (hidden)
-pqsb-recover verify-tx \
-  --network mainnet \
+pqsb-recover --network mainnet verify-tx \
   --kind tags-80 \
   --index 0 \
   --funding-tx funding.hex \
@@ -321,30 +327,22 @@ pqsb-recover verify-tx \
 > [!CAUTION]
 > **`pqsb-recover verify-tx` derives the vault lock from your BIP-39 mnemonic and MUST only be run on the offline machine.** Never run `verify-tx` on an internet-connected machine during air-gapped recovery.
 
-Copy only the signed raw transaction hex (for example, `spend.hex`) back to the online machine.
+#### Broadcast (Online, Seedless)
 
-### Step 5 (Online): Broadcast the signed transaction
-
-Broadcast the signed raw transaction hex on the online machine using `pqsb-recover broadcast --kind <kind> --raw-tx <hex-or-file>` — which takes **zero seed phrase** and supports Esplora / Bitcoin Core RPC for Standard vaults and MARA Slipstream for Legacy vaults — or any external broadcast tool:
-
-- **Standard (`tags-80`, `pins-80`, `mpins-80-dev`)**:
+- **Via `signed.json` (Transfer USB, supports Standard SegWit & Enhanced `legacy-124`):**
   ```bash
-  # Seedless broadcast via default Esplora (or pass --esplora / --rpc-url)
-  pqsb-recover broadcast --network mainnet --kind tags-80 --raw-tx spend.hex
-  ```
-  Or broadcast manually via `bitcoin-cli sendrawtransaction <hex>`, Esplora (`POST /tx`), or `mempool.space/tx/push`.
-- **Enhanced (`legacy-124`)**:
-  ```bash
-  # Seedless direct-to-miner submission via MARA Slipstream
+  # Verifies raw_tx_sha256 & txid, shows decoded payment review with [y/N], and routes automatically
+  pqsb-recover broadcast --file signed.json
+
+  # For files containing Enhanced (legacy-124) spends via MARA Slipstream:
   export SLIPSTREAM_API_KEY="your-api-key"
   pqsb-recover broadcast \
-    --network mainnet \
-    --kind legacy-124 \
-    --raw-tx spend.hex \
+    --file signed.json \
     --slipstream-url https://slipstream.mara.com \
     --slipstream-api-key-env SLIPSTREAM_API_KEY
   ```
-  Or submit the raw transaction hex manually through a participating miner's direct submission portal (such as MARA Slipstream).
+- **Via animated BBQr (`B$2T`) QR (zero USB back, Standard SegWit):** Scan the terminal QR from `--qr` directly into **Sparrow Wallet** (*File → Open Transaction → Scan QR*) or **Nunchuk**, verify the destination and amount, and broadcast.
+- **Via raw `.hex` file:** `pqsb-recover --network mainnet broadcast --kind tags-80 --raw-tx spend.hex` (or submit via `bitcoin-cli sendrawtransaction`, Esplora `POST /tx`, or a miner portal).
 
 ---
 

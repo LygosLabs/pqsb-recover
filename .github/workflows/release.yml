@@ -27,8 +27,22 @@ jobs:
             readelf_cmd: readelf
             cross_linux_arm64: false
             linux_vulkan: true
+            linux_musl: false
             windows_vulkan: false
             cargo_features: "--features vulkan"
+            macos_deployment_target: ""
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            archive: tar.gz
+            bin_ext: ""
+            strip_cmd: strip
+            readelf_cmd: ""
+            cross_linux_arm64: false
+            linux_vulkan: false
+            linux_musl: true
+            windows_vulkan: false
+            cargo_features: ""
+            macos_deployment_target: ""
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-latest
             archive: tar.gz
@@ -37,8 +51,10 @@ jobs:
             readelf_cmd: aarch64-linux-gnu-readelf
             cross_linux_arm64: true
             linux_vulkan: true
+            linux_musl: false
             windows_vulkan: false
             cargo_features: "--features vulkan"
+            macos_deployment_target: ""
           - target: aarch64-apple-darwin
             os: macos-latest
             archive: tar.gz
@@ -47,6 +63,7 @@ jobs:
             readelf_cmd: ""
             cross_linux_arm64: false
             linux_vulkan: false
+            linux_musl: false
             windows_vulkan: false
             cargo_features: ""
             macos_deployment_target: "11.0"
@@ -58,6 +75,7 @@ jobs:
             readelf_cmd: ""
             cross_linux_arm64: false
             linux_vulkan: false
+            linux_musl: false
             windows_vulkan: false
             cargo_features: ""
             macos_deployment_target: "11.0"
@@ -69,8 +87,10 @@ jobs:
             readelf_cmd: ""
             cross_linux_arm64: false
             linux_vulkan: false
+            linux_musl: false
             windows_vulkan: true
             cargo_features: "--features vulkan"
+            macos_deployment_target: ""
 
     steps:
       - name: Checkout repository
@@ -97,6 +117,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu binutils-aarch64-linux-gnu glslc libvulkan-dev
+
+      - name: Install Linux musl toolchain
+        if: matrix.linux_musl
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
 
       - name: Install pinned LunarG Vulkan SDK (SHA-256 verified, copy_only)
         if: matrix.windows_vulkan
@@ -133,6 +159,7 @@ jobs:
           CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
           AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_x86_64_unknown_linux_musl: musl-gcc
           MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos_deployment_target }}
         run: cargo build --release --locked ${{ matrix.cargo_features }} --bin pqsb-recover --target ${{ matrix.target }}
 
@@ -166,6 +193,22 @@ jobs:
         if: matrix.strip_cmd != ''
         shell: bash
         run: ${{ matrix.strip_cmd }} "target/${{ matrix.target }}/release/pqsb-recover${{ matrix.bin_ext }}"
+
+      - name: Verify static musl binary (zero dynamic dependencies)
+        if: matrix.linux_musl
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="target/${{ matrix.target }}/release/pqsb-recover"
+          FILE_OUT="$(file "$BIN")"
+          echo "$FILE_OUT"
+          if ! printf '%s\n' "$FILE_OUT" | grep -Eq "statically linked|static-pie linked"; then
+            echo "error: musl release binary must be statically linked" >&2
+            ldd "$BIN" 2>&1 || true
+            exit 1
+          fi
+          "$BIN" --version
+          "$BIN" doctor --offline --no-state
 
       - name: Package tarball (Unix)
         if: matrix.archive == 'tar.gz'
@@ -204,6 +247,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Download build artifacts
         uses: actions/download-artifact@v4
@@ -212,11 +257,28 @@ jobs:
           merge-multiple: true
 
       - name: Generate SHA256SUMS.txt
+        shell: bash
         run: |
           set -euo pipefail
           cd dist
-          sha256sum pqsb-recover-*.tar.gz pqsb-recover-*.zip > SHA256SUMS.txt
+          shopt -s nullglob
+          raw_archives=(pqsb-recover-*.tar.gz pqsb-recover-*.zip)
+          if [ "${#raw_archives[@]}" -ne 6 ]; then
+            echo "error: expected 6 release archives, found ${#raw_archives[@]}" >&2
+            printf '  %s\n' "${raw_archives[@]}" >&2
+            exit 1
+          fi
+          mapfile -t archives < <(printf '%s\n' "${raw_archives[@]}" | LC_ALL=C sort)
+          sha256sum "${archives[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+      - name: Generate build provenance attestations
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/pqsb-recover-*.tar.gz
+            dist/pqsb-recover-*.zip
+            dist/SHA256SUMS.txt
 
       - name: Create or update GitHub Release
         env:
