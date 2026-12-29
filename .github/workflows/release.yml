@@ -32,13 +32,13 @@ jobs:
             strip_cmd: aarch64-linux-gnu-strip
             cross_linux_arm64: true
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-latest
             archive: tar.gz
             bin_ext: ""
             strip_cmd: strip -x
             cross_linux_arm64: false
           - target: x86_64-apple-darwin
-            os: macos-14
+            os: macos-latest
             archive: tar.gz
             bin_ext: ""
             strip_cmd: strip -x
