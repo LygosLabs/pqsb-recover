@@ -10,7 +10,8 @@
   locktime 0, the outputs, then a zero-value OP_RETURN carrying the nonce SHA-256(seed || LE64(k))), searched in the
   order reference.rs defines, with Espresso's digests, lookups and signers.
 
-Run from anywhere, with the clone's path, in isolated mode:
+Run from anywhere, in isolated mode, with the path in a git checkout of Espresso at 944bc93 (the revision is read
+from it with git rev-parse):
 
     python3 -I gen_vectors.py /path/to/pqsb/pqai-btc-everything/implementation-app > ../vectors.json
 
@@ -97,6 +98,47 @@ def ripemd160(msg):
 assert ripemd160(b'').hex() == '9c1185a5c5e9fc54612808977ee8f548b2258d31'
 assert ripemd160(b'abc').hex() == '8eb208f7e05d987a9b044a8e98c6b087f15a0bfc'
 assert ripemd160(b'a' * 1000).hex() == 'aa69deee9a8922e92f8105e007f76110f381e9cf'
+
+
+class _Ripemd160:
+    """A hashlib-style object over `ripemd160`, for Espresso's `hashlib.new('ripemd160', ...)` calls."""
+    name, digest_size, block_size = 'ripemd160', 20, 64
+
+    def __init__(self, data=b''):
+        self._data = bytes(data)
+
+    def update(self, data):
+        self._data += bytes(data)
+
+    def digest(self):
+        return ripemd160(self._data)
+
+    def hexdigest(self):
+        return self.digest().hex()
+
+    def copy(self):
+        return _Ripemd160(self._data)
+
+
+# OpenSSL 3 drops RIPEMD-160 unless its legacy provider is loaded, and Espresso's qsb2 (script.hash160 and the script
+# model at both pins, the scanner at 7f04250) asks hashlib for it, so without a fallback those calls raise
+# "unsupported hash type ripemd160".
+# Only the missing algorithm is replaced, and only when hashlib cannot provide it. Espresso's HASH160 then runs this
+# file's RIPEMD-160, so the hash160 assert below no longer compares two implementations: load the legacy provider
+# (OPENSSL_CONF) to keep that cross-check.
+try:
+    hashlib.new('ripemd160')
+except ValueError:
+    _hashlib_new = hashlib.new
+
+    def _new_with_ripemd160(name, data=b'', **kwargs):
+        if name.lower() == 'ripemd160':
+            return _Ripemd160(data)
+        return _hashlib_new(name, data, **kwargs)
+
+    hashlib.new = _new_with_ripemd160
+    print('gen_vectors: hashlib has no RIPEMD-160 (OpenSSL 3 without the legacy provider); using the one in this file',
+          file=sys.stderr)
 
 
 def hash160(b):

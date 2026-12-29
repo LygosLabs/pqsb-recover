@@ -3,7 +3,11 @@ EspressoSystems/PQSB PR #36 at 7f04250 (`pqai-btc-everything/implementation-app/
 `pqsb-lean/scripts/tag113_vectors.py`), extracted from the clone and run with no network:
 
     git -C <clone> archive 7f04250 pqai-btc-everything/implementation-app pqsb-lean/scripts | tar -x -C <dir>
-    unshare -rn python3 -I gen/gen_tags.py <dir> > vectors.json
+    unshare -rn python3 -I -B gen/gen_tags.py <dir> > vectors.json
+
+It takes about three minutes. `unshare` is Linux-only: drop `unshare -rn` on macOS, or where unprivileged user
+namespaces are disabled. The script loads
+`../pqsb-v1/gen/gen_vectors.py`, so the RIPEMD-160 fallback described in `../pqsb-v1/README.md` applies here too.
 
 What it holds, and what `tests/tags.rs` checks against it:
 
