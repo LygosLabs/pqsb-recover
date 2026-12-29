@@ -17,6 +17,7 @@ Independent, zero-Lygos-server self-custody recovery CLI for **Lygos Quantum Vau
 - [CLI Commands & Backends](#cli-commands--backends)
 - [Air-Gapped Recovery](#air-gapped-recovery)
 - [One-Time Spend Safety Rules](#one-time-spend-safety-rules)
+- [Troubleshooting & Diagnostics](#troubleshooting--diagnostics)
 - [Verifying Derivation Independently](#verifying-derivation-independently)
 - [Security](#security)
 - [License](#license)
@@ -41,16 +42,48 @@ The release binary is written to `./target/release/pqsb-recover`. Run `./target/
 > [!TIP]
 > Pre-built release binaries and `SHA256SUMS.txt` checksums are published on the [GitHub Releases](https://github.com/LygosLabs/pqsb-recover/releases) page for Linux (`x86_64`, `aarch64`), macOS (`aarch64`, `x86_64`), and Windows (`x86_64`). Always verify SHA-256 checksums before running downloaded binaries, or build from source.
 
-### 1. Discover funded vaults (`scan`)
+### Option 1: Guided Interactive Recovery Wizard (recommended)
 
-`scan` prompts interactively for your BIP-39 mnemonic (hidden TTY input — mnemonics are never accepted as CLI arguments) and automatically searches all four vault kinds (`tags-80`, `pins-80`, `mpins-80-dev`, and `legacy-124`) using BIP-44-style gap-limit scanning:
+Run `pqsb-recover` directly in an interactive terminal (or invoke `pqsb-recover recover` / `pqsb-recover wizard`) to walk through the entire recovery flow step-by-step:
+
+```bash
+# Launch the guided interactive recovery wizard (prompts for network)
+pqsb-recover
+
+# Or launch explicitly on a specific network / dry-run / custom scan settings
+pqsb-recover recover
+pqsb-recover --network testnet4 recover --dry-run
+pqsb-recover recover --gap-limit 40 --threads 8
+```
+
+The wizard guides you safely end-to-end:
+
+1. **One-time seed entry & fingerprint check:** Prompts once (hidden TTY input, with up to 3 retry attempts that never echo mistyped words) for your 12/15/18/21/24-word BIP-39 mnemonic and optional BIP-39 passphrase, then prints your standard 8-hex-character **BIP-32 master fingerprint** (matching Coldcard, Sparrow, SeedSigner, Ledger, and Bitcoin Core) so you can catch seed or passphrase typos immediately.
+2. **Automatic multi-kind discovery:** Scans all four vault kinds (`tags-80`, `pins-80`, `mpins-80-dev`, `legacy-124`) with live progress on `stderr`, and offers to scan deeper if no spendable vaults appear in the initial gap window.
+3. **Vault, fee, and mode selection:** Lets you pick which funded vault(s) to recover, choose full sweep or partial send with change, pick live fee tiers (Fast ~1 block, Medium ~3 blocks, Economy ~6 blocks, or Custom sat/vB), and choose spend mode (`fresh` or `two-level`) or `--dry-run`.
+4. **Framed Transaction Review Card:** Displays a framed summary of network, vault, funding outpoint, exact BTC/sat amounts, fee rate, spend mode, broadcast target, and one-time burn warnings, requiring explicit default-no **`[y/N]`** confirmation before CPU grinding starts.
+5. **Live grinding progress & explorer links:** Displays real-time tries/sec progress (`Ctrl-C` stops gracefully and saves a resumable checkpoint to `~/.pqsb-recover/state.json`), verifies the spend through the local consensus/policy gate, records the burn atomically, broadcasts, and prints a public block explorer link (`mempool.space` for mainnet/testnet4, `mutinynet.com` for signet).
+
+### Option 2: Direct Scriptable Subcommands
+
+For automation, CI, custom pipelines, or air-gapped workflows, invoke subcommands directly (`scan`, `spend`, `broadcast`, `status`, `doctor`). Global formatting and automation flags work across commands:
+
+- `--yes` / `-y` (on `spend` and `broadcast`): skip the interactive `[y/N]` confirmation prompt.
+- `--dry-run` (on `spend` and `recover`): grind, consensus-verify, and print raw transaction hex without broadcasting.
+- `--json`: emit machine-readable JSON on `stdout` for every command.
+- `--color <auto|always|never>` and `NO_COLOR` / `CLICOLOR_FORCE`: control ANSI color output.
+- `--quiet` / `-q`: suppress non-essential `stderr` progress spinners and next-step hints.
+
+#### 1. Discover funded vaults (`scan`)
+
+`scan` prompts interactively for your BIP-39 mnemonic (hidden TTY input — mnemonics are never accepted as CLI arguments), displays your **BIP-32 master fingerprint**, and automatically searches all four vault kinds (`tags-80`, `pins-80`, `mpins-80-dev`, and `legacy-124`) using BIP-44-style gap-limit scanning:
 
 ```bash
 # Scan mainnet via default Esplora (mempool.space)
 pqsb-recover scan --network mainnet
 
-# Scan against your own Esplora instance
-pqsb-recover scan --network mainnet --esplora https://your-esplora.example/api
+# Scan against your own Esplora instance (machine-readable JSON)
+pqsb-recover --network mainnet --json scan --esplora https://your-esplora.example/api
 
 # Scan against your own Bitcoin Core node (cookie auth)
 pqsb-recover scan --network mainnet \
@@ -58,24 +91,33 @@ pqsb-recover scan --network mainnet \
   --rpc-cookie ~/.bitcoin/.cookie
 ```
 
-### 2. Sweep a Standard vault (`tags-80` / `pins-80`)
+#### 2. Sweep a Standard vault (`tags-80` / `pins-80`)
 
 Standard vaults use standard SegWit v0 P2WSH scripts and relay over the public Bitcoin network:
 
 ```bash
-# Build, locally verify (consensus + policy gate), and broadcast a Standard vault spend
+# Interactive review card + [y/N] confirmation, local consensus/policy gate, and broadcast
 pqsb-recover spend \
   --network mainnet \
   --kind tags-80 \
   --index 0 \
   --to bc1q<destination-address>
+
+# Non-interactive / scripted spend (explicit fee rate, skips TTY confirmation)
+pqsb-recover spend \
+  --network mainnet \
+  --kind tags-80 \
+  --index 0 \
+  --to bc1q<destination-address> \
+  --fee-rate 10 \
+  --yes
 ```
 
-You can inspect and verify the signed transaction before broadcasting by passing `--dry-run`, or resume an interrupted CPU search later (`Ctrl-C` saves a checkpoint to `~/.pqsb-recover/state.json`).
+Pass `--dry-run` to inspect and verify the signed transaction without broadcasting. Pressing `Ctrl-C` during grinding saves a resumable checkpoint to `~/.pqsb-recover/state.json`; re-run the exact same `spend` command (or inspect `pqsb-recover status`) to resume. If a broadcast fails after signing, rebroadcast the saved raw transaction seedlessly via `pqsb-recover broadcast --kind <kind> --index <index> --script-hash <script_hash>` without ever re-grinding.
 
 `spend` defaults to `--mode fresh` across all lock kinds (staying inside the PQSB paper's fresh-nonce security proof); pass `--mode two-level` explicitly for ~2× faster SegWit spends (see [`SECURITY.md`](SECURITY.md#5-spend-mode-tradeoffs-fresh-vs-fresh-aligned-vs-two-level)). When estimating fees automatically, `spend` enforces a hard safety ceiling (`10,000 sat/vB`, `<= 0.05 BTC`, and `<= 10%` of vault value) before grinding unless explicitly overridden with `--fee-rate`, `--fee-sats`, or `--allow-high-fee`.
 
-### 3. Sweep an Enhanced vault (`legacy-124`)
+#### 3. Sweep an Enhanced vault (`legacy-124`)
 
 Enhanced (`legacy-124`) vaults are 100% self-custodial and signed locally from your seed, but require direct-to-miner submission (see [Standard vs Enhanced Broadcast](#standard-vs-enhanced-broadcast)):
 
@@ -136,13 +178,18 @@ Both Standard and Enhanced vaults are fully self-custodial — your BIP-39 seed 
 
 | Command | Purpose |
 | --- | --- |
+| `recover` (alias: `wizard`) | Guided interactive recovery wizard (default when running `pqsb-recover` in an interactive terminal with no subcommand): one-time seed entry with BIP-32 fingerprint check, multi-kind scan, fee/vault picker, framed Transaction Review Card, live grinding progress, and broadcast |
 | `scan` | Automatically discover vaults across all four kinds (`tags-80`, `pins-80`, `mpins-80-dev`, `legacy-124`) from your seed and check burn status |
-| `spend` | Grind (defaults to `--mode fresh` across all kinds; pass `--mode two-level` for ~2× faster SegWit spends), verify (consensus + policy gate), record in local burn ledger, and broadcast (or `--dry-run` export) a vault spend |
-| `broadcast` | Broadcast an already-signed raw transaction (`--kind <kind> --raw-tx <HEX_OR_FILE>`, seedless) or rebroadcast a previously signed vault spend stored in `~/.pqsb-recover/state.json` (`--kind`, `--index`, `--script-hash`) without ever re-grinding a second witness |
+| `spend` | Grind (defaults to `--mode fresh` across all kinds; pass `--mode two-level` for ~2× faster SegWit spends), confirm via Transaction Review Card on TTYs (or pass `--yes`), verify (consensus + policy gate), record in local burn ledger, and broadcast (or `--dry-run` export) a vault spend |
+| `broadcast` | Broadcast an already-signed raw transaction (`--kind <kind> --raw-tx <HEX_OR_FILE>`, seedless) or rebroadcast a previously signed vault spend stored in `~/.pqsb-recover/state.json` (`--kind`, `--index`, `--script-hash`) without ever re-grinding a second witness (pass `--yes` to skip TTY confirmation) |
+| `status` (alias: `ledger`) | Inspect local burn ledger (`~/.pqsb-recover/state.json`), unbroadcast signed spends (with exact rebroadcast commands), paused `Ctrl-C` checkpoints, and file permissions without entering a seed phrase (redacts checkpoint search seeds and raw tx hex in both human and `--json` output) |
+| `doctor` | Run self-diagnostics verifying CPU SHA-256 hardware acceleration, Lean byte-certificates (`tags-80`, `pins-80`), local ledger permissions, and chain backend genesis/fees. Pass `--offline` on air-gapped machines to skip all network checks |
 | `export-watch` | Export a public-only watch bundle (`WatchBundle` JSON, zero secrets) on an air-gapped machine |
 | `scan-watch` | Scan a watch-only bundle on an online machine with no seed present |
-| `derive` | Derive and display public details (`address`, `scriptPubKey`, `script_hash`, Lean verification status) for a specific `(network, kind, index)` |
+| `derive` | Derive and display public details (`Seed fingerprint`, `address`, `scriptPubKey`, `script_hash`, Lean verification status) for a specific `(network, kind, index)` |
 | `verify-tx` | Independently verify a raw PQSB spend transaction against its funding transaction and seed-derived lock script using the pure-Rust consensus/policy gate (**offline-only** in air-gapped recovery — requires your mnemonic) |
+
+Global flags such as `--network`, `--esplora`, `--rpc-url`, `--state-file`, `--no-state`, `--seed-stdin`, `--seed-file`, `--no-passphrase`, `--json`, `--color <auto|always|never>`, `--quiet` (`-q`), and `--timeout-secs` can be passed before or after any subcommand. `NO_COLOR` (non-empty) disables ANSI colors in `--color auto` mode.
 
 ### Supported networks
 
@@ -173,7 +220,16 @@ Mnemonics and optional BIP-39 passphrases are **never** accepted as CLI flags or
 
 To recover funds without ever putting your BIP-39 mnemonic on an internet-connected machine, split the workflow between an **offline** machine (holding your seed) and an **online** machine (talking to Bitcoin):
 
-### Step 1 (Offline): Export a public-only watch bundle
+### Step 1 (Offline): Verify the air-gapped environment & export a public-only watch bundle
+
+First, optionally verify your air-gapped binary, CPU SHA-256 hardware acceleration, exact Lean byte-certificates (`tags-80`, `pins-80`), and local ledger permissions with **zero network calls**:
+
+```bash
+# On the air-gapped machine — makes zero network calls
+pqsb-recover doctor --offline
+```
+
+Then export your public-only watch bundle:
 
 ```bash
 # On the air-gapped machine — prompts for your mnemonic (hidden)
@@ -209,6 +265,8 @@ pqsb-recover spend \
 `utxo.json` contains only public chain data (`network`, `kind`, `index`, `funding_tx_hex`, `funding_vout`, `spent_txo_count`, and whether prior spend history was verified). Copy `utxo.json` to the air-gapped machine.
 
 ### Step 4 (Offline): Sign and locally verify the spend
+
+If you did not run it in Step 1, you can run `pqsb-recover doctor --offline` on the air-gapped machine before signing to confirm Lean script certificates, CPU SHA-256 acceleration, and ledger `0600` permissions with zero network traffic.
 
 ```bash
 # On the air-gapped machine — prompts for your mnemonic (hidden); pass --fee-rate or --fee-sats
@@ -285,6 +343,42 @@ PQSB vaults are hash-based one-time locks. Every valid spend reveals cryptograph
 <a id="bitcoin-core-scantxoutset-history-caveat"></a>
 > [!WARNING]
 > **Bitcoin Core `scantxoutset` only inspects the current unspent UTXO set.** Unlike Esplora's full scripthash index, `scantxoutset` cannot tell whether a script was spent in the past and later re-funded (`history_known = false`). When using `--rpc-url`, `scan` emits an unknown-history warning AND `spend` (including offline `--offline-utxo` exported from RPC) **fails closed** unless you explicitly pass `--allow-unknown-history` after confirming independently (or via an Esplora indexer) that the vault script was never spent. Always keep your local `~/.pqsb-recover/state.json` intact.
+
+---
+
+## Troubleshooting & Diagnostics
+
+### Environment & backend health (`doctor`)
+
+Run `pqsb-recover doctor` before a recovery (or whenever a scan/spend fails) to verify CPU SHA-256 acceleration (`x86-64 SHA-NI` / `ARMv8 SHA-2`), Lean byte-certificates (`tags-80`, `pins-80`), local ledger permissions, chain backend reachability, genesis block match against `--network`, and live fee estimates:
+
+```bash
+# Full online diagnostics on mainnet (or pass --network / --esplora / --rpc-url)
+pqsb-recover doctor
+
+# Air-gapped diagnostics (zero network calls)
+pqsb-recover doctor --offline
+
+# Machine-readable JSON report (exits non-zero if any check fails)
+pqsb-recover --network mainnet --json doctor
+```
+
+### Inspecting burned vaults, unbroadcast spends, and paused checkpoints (`status`)
+
+Run `pqsb-recover status` (alias `pqsb-recover ledger`) at any time without entering a seed phrase:
+
+```bash
+# Show all burned vaults, unbroadcast signed spends, and paused checkpoints
+pqsb-recover status
+
+# Filter to mainnet or emit redacted JSON
+pqsb-recover --network mainnet status
+pqsb-recover --json status
+```
+
+- **Unbroadcast spend after a network error?** `status` flags it as `UNBROADCAST` and prints the exact copy-paste `pqsb-recover --network <net> broadcast --kind <kind> --index <index> --script-hash <hash>` command. **Never re-grind a vault that already has a signed transaction.**
+- **Paused a long grind with `Ctrl-C`?** `status` shows saved checkpoint progress (`tries`, `destination`, `amount_sats`, `fee_sats`, `spend_mode`). Re-run the exact same `pqsb-recover spend ...` command to resume from the saved checkpoint.
+- **No vaults found during `scan` or `recover`?** Check the **BIP-32 master fingerprint** printed when your seed loads against your hardware or software wallet (Coldcard, Sparrow, SeedSigner, Ledger, Bitcoin Core) to confirm there is no typo in your mnemonic or BIP-39 passphrase, and try raising `--gap-limit` (e.g. `--gap-limit 40`).
 
 ---
 

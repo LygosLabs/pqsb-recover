@@ -2852,3 +2852,672 @@ fn regression_f03_f13_f15_default_fresh_cancel_scan_and_input_polish() {
         SeedMaterial::from_mnemonic(ABANDON_MNEMONIC, "TREZOR").expect("expected trezor");
     assert_eq!(with_pass.slip21_key(), expected_trezor.slip21_key());
 }
+
+// ---------------------------------------------------------------------------
+// 7. UX, Diagnostics (`doctor`, `status`), Lock-Release & Zero-Leak CLI E2E Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cli_derive_bip32_fingerprint_and_zero_leak_mnemonic_errors() {
+    let stdin_seed = format!("{ABANDON_MNEMONIC}\n");
+
+    // Human `derive` output displays the standard BIP-32 master fingerprint (`73c5da0a`).
+    let human_out = run_cli(
+        &[
+            "--seed-stdin",
+            "--no-passphrase",
+            "--network",
+            "mainnet",
+            "--no-state",
+            "--color",
+            "never",
+            "derive",
+            "--kind",
+            "tags-80",
+            "--index",
+            "0",
+        ],
+        Some(&stdin_seed),
+        &[],
+    );
+    assert!(
+        human_out.status.success(),
+        "human derive failed: stderr={}",
+        String::from_utf8_lossy(&human_out.stderr)
+    );
+    let human_stdout = String::from_utf8_lossy(&human_out.stdout);
+    assert!(
+        human_stdout.contains("Seed fingerprint: 73c5da0a"),
+        "expected BIP-32 master fingerprint 73c5da0a in derive stdout, got:\n{human_stdout}"
+    );
+    assert!(human_stdout.contains("VERIFIED"));
+
+    // JSON `derive` preserves exact `DerivedVaultInfo` schema without extra fields.
+    let json_out = run_cli(
+        &[
+            "--seed-stdin",
+            "--no-passphrase",
+            "--network",
+            "mainnet",
+            "--no-state",
+            "--json",
+            "derive",
+            "--kind",
+            "tags-80",
+            "--index",
+            "0",
+        ],
+        Some(&stdin_seed),
+        &[],
+    );
+    assert!(
+        json_out.status.success(),
+        "json derive failed: stderr={}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let json_val: Value = serde_json::from_slice(&json_out.stdout).expect("parse derive JSON");
+    let mut keys: Vec<&str> = json_val
+        .as_object()
+        .expect("derive JSON must be an object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        vec![
+            "address",
+            "index",
+            "kind",
+            "label",
+            "lean_cert_verified",
+            "network",
+            "script_bytes",
+            "script_hash",
+            "script_pubkey_hex",
+        ]
+    );
+    let parsed_info: DerivedVaultInfo =
+        serde_json::from_value(json_val).expect("deserialize DerivedVaultInfo");
+    assert_eq!(parsed_info.network, Network::Mainnet);
+    assert_eq!(parsed_info.kind, LockKind::Tags80);
+    assert_eq!(parsed_info.index, 0);
+    assert!(parsed_info.lean_cert_verified);
+
+    // Invalid secret-like word on `--seed-stdin`: reports exact 1-based position and NEVER leaks word.
+    let bad_word = "supersecretbadword";
+    let bad_mnemonic = format!(
+        "abandon abandon {bad_word} abandon abandon abandon abandon abandon abandon abandon abandon about\n"
+    );
+    let bad_out = run_cli(
+        &[
+            "--seed-stdin",
+            "--no-passphrase",
+            "--network",
+            "mainnet",
+            "--no-state",
+            "derive",
+            "--kind",
+            "tags-80",
+            "--index",
+            "0",
+        ],
+        Some(&bad_mnemonic),
+        &[],
+    );
+    assert!(
+        !bad_out.status.success(),
+        "invalid mnemonic must exit non-zero"
+    );
+    let bad_stdout = String::from_utf8_lossy(&bad_out.stdout);
+    let bad_stderr = String::from_utf8_lossy(&bad_out.stderr);
+    assert!(
+        bad_stderr.contains("word #3 is not in the English BIP-39 wordlist"),
+        "expected zero-leak word position diagnostic on stderr, got:\n{bad_stderr}"
+    );
+    assert!(
+        !bad_stdout.contains(bad_word) && !bad_stderr.contains(bad_word),
+        "secret bad word leaked in output! stdout={bad_stdout:?} stderr={bad_stderr:?}"
+    );
+}
+
+#[test]
+fn cli_doctor_offline_live_esplora_and_network_mismatch() {
+    // 1. Offline doctor: zero network calls, Lean certificates pass, chain_backend skipped.
+    let offline_out = run_cli(
+        &[
+            "--network",
+            "mainnet",
+            "--no-state",
+            "--json",
+            "doctor",
+            "--offline",
+        ],
+        None,
+        &[],
+    );
+    assert!(
+        offline_out.status.success(),
+        "doctor --offline failed: stderr={}",
+        String::from_utf8_lossy(&offline_out.stderr)
+    );
+    let offline_json: Value =
+        serde_json::from_slice(&offline_out.stdout).expect("parse offline doctor JSON");
+    assert_eq!(offline_json["network"], "mainnet");
+    assert_eq!(offline_json["offline"], true);
+    assert_eq!(offline_json["ok"], true);
+
+    let find_check = |report: &Value, name: &str| -> Value {
+        report["checks"]
+            .as_array()
+            .expect("checks array")
+            .iter()
+            .find(|c| c["name"] == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing doctor check '{name}' in {report}"))
+    };
+
+    let lean_check = find_check(&offline_json, "lean_certificates");
+    assert_eq!(lean_check["status"], "pass");
+    assert!(lean_check["detail"]
+        .as_str()
+        .is_some_and(|d| d.contains("tags-80") && d.contains("pins-80")));
+
+    let offline_chain = find_check(&offline_json, "chain_backend");
+    assert_eq!(offline_chain["status"], "pass");
+    assert!(offline_chain["detail"]
+        .as_str()
+        .is_some_and(|d| d.contains("skipped (--offline)")));
+
+    // 2. Live doctor against local MockEsploraServer (regtest): exits 0 and reports live fee rates.
+    let esplora = MockEsploraServer::start(GENESIS_REGTEST);
+    let esplora_url = esplora.url();
+    let live_out = run_cli(
+        &[
+            "--network",
+            "regtest",
+            "--esplora",
+            &esplora_url,
+            "--no-state",
+            "--json",
+            "doctor",
+        ],
+        None,
+        &[],
+    );
+    assert!(
+        live_out.status.success(),
+        "live doctor failed: stderr={}",
+        String::from_utf8_lossy(&live_out.stderr)
+    );
+    let live_json: Value =
+        serde_json::from_slice(&live_out.stdout).expect("parse live doctor JSON");
+    assert_eq!(live_json["network"], "regtest");
+    assert_eq!(live_json["offline"], false);
+    assert_eq!(live_json["ok"], true);
+    let live_chain = find_check(&live_json, "chain_backend");
+    assert_eq!(live_chain["status"], "pass");
+    let chain_detail = live_chain["detail"].as_str().expect("chain_backend detail");
+    assert!(
+        chain_detail.contains("genesis verified")
+            && chain_detail.contains("1b=")
+            && chain_detail.contains("3b=")
+            && chain_detail.contains("6b=")
+            && chain_detail.contains("sat/vB"),
+        "expected genesis verified + live fee rates in chain_backend detail, got: {chain_detail}"
+    );
+
+    // 3. Mismatched network (mainnet against regtest mock): emits full JSON report with
+    //    `chain_backend == fail`, `ok == false`, and exits non-zero.
+    let mismatch_out = run_cli(
+        &[
+            "--network",
+            "mainnet",
+            "--esplora",
+            &esplora_url,
+            "--no-state",
+            "--json",
+            "doctor",
+        ],
+        None,
+        &[],
+    );
+    assert!(
+        !mismatch_out.status.success(),
+        "doctor with network mismatch must exit non-zero"
+    );
+    let mismatch_json: Value =
+        serde_json::from_slice(&mismatch_out.stdout).expect("parse mismatch doctor JSON");
+    assert_eq!(mismatch_json["network"], "mainnet");
+    assert_eq!(mismatch_json["ok"], false);
+    assert_eq!(
+        find_check(&mismatch_json, "lean_certificates")["status"],
+        "pass"
+    );
+    assert_eq!(
+        find_check(&mismatch_json, "chain_backend")["status"],
+        "fail"
+    );
+}
+
+#[test]
+fn cli_status_reports_spends_checkpoints_and_strictly_redacts_secrets() {
+    use pqsb_recover::ledger::{RedactedSecret, SearchCheckpointRecord};
+
+    let tmp = TempDir::new("cli-status-redaction");
+    let ledger_path = tmp.child("state.json");
+    let state_str = ledger_path.to_str().expect("utf8 state path");
+
+    let hash_broadcast = "11".repeat(32);
+    let hash_unbroadcast = "22".repeat(32);
+    let hash_checkpoint = "33".repeat(32);
+    let spend_txid_broadcast = "aa".repeat(32);
+    let spend_txid_unbroadcast = "bb".repeat(32);
+    let funding_txid = "cc".repeat(32);
+
+    let raw_tx_sentinel_a = "02000000aaaa1111bbbb2222cccc3333";
+    let raw_tx_sentinel_b = "02000000dddd4444eeee5555ffff6666";
+    let search_seed_sentinel = "deadbeefcafef00ddeadbeefcafef00ddeadbeefcafef00ddeadbeefcafef00d";
+    let checkpoint_hex_sentinel = "feedface0123456789abcdef0011223344556677";
+
+    {
+        let mut ledger = LocalLedger::open(ledger_path.clone()).expect("open ledger");
+        ledger
+            .record_spent(SpentVaultRecord {
+                network: "regtest".to_owned(),
+                kind: "tags-80".to_owned(),
+                index: 0,
+                script_hash: hash_broadcast.clone(),
+                funding_txid: funding_txid.clone(),
+                funding_vout: 0,
+                spend_txid: spend_txid_broadcast.clone(),
+                spend_mode: "fresh".to_owned(),
+                raw_tx_hex: raw_tx_sentinel_a.to_owned(),
+                broadcast: true,
+                recorded_at_unix: 1_700_000_001,
+            })
+            .expect("record broadcast spend");
+        ledger
+            .record_spent(SpentVaultRecord {
+                network: "regtest".to_owned(),
+                kind: "pins-80".to_owned(),
+                index: 1,
+                script_hash: hash_unbroadcast.clone(),
+                funding_txid: funding_txid.clone(),
+                funding_vout: 1,
+                spend_txid: spend_txid_unbroadcast.clone(),
+                spend_mode: "two-level".to_owned(),
+                raw_tx_hex: raw_tx_sentinel_b.to_owned(),
+                broadcast: false,
+                recorded_at_unix: 1_700_000_002,
+            })
+            .expect("record unbroadcast spend");
+        ledger
+            .save_checkpoint(SearchCheckpointRecord {
+                network: "regtest".to_owned(),
+                kind: "tags-80".to_owned(),
+                index: 2,
+                script_hash: hash_checkpoint.clone(),
+                funding_txid,
+                funding_vout: 0,
+                destination: "bcrt1qstatusdestination0000000000000000000".to_owned(),
+                change_address: None,
+                amount_sats: 140_000,
+                fee_sats: 10_000,
+                spend_mode: "fresh".to_owned(),
+                search_seed_hex: RedactedSecret::new(search_seed_sentinel.to_owned()),
+                checkpoint_hex: checkpoint_hex_sentinel.to_owned(),
+                tries: 123_456,
+                updated_at_unix: 1_700_000_003,
+            })
+            .expect("save checkpoint");
+    }
+
+    let forbidden_secrets = [
+        search_seed_sentinel,
+        checkpoint_hex_sentinel,
+        raw_tx_sentinel_a,
+        raw_tx_sentinel_b,
+        "search_seed_hex",
+        "checkpoint_hex",
+        "raw_tx_hex",
+    ];
+
+    // 1. JSON status output
+    let json_out = run_cli(&["--state-file", state_str, "--json", "status"], None, &[]);
+    assert!(
+        json_out.status.success(),
+        "status --json failed: stderr={}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let json_stdout = String::from_utf8_lossy(&json_out.stdout);
+    let json_stderr = String::from_utf8_lossy(&json_out.stderr);
+    for forbidden in forbidden_secrets {
+        assert!(
+            !json_stdout.contains(forbidden) && !json_stderr.contains(forbidden),
+            "status --json leaked forbidden secret/field '{forbidden}'"
+        );
+    }
+    let status_json: Value = serde_json::from_str(&json_stdout).expect("parse status JSON");
+    assert_eq!(status_json["ledger_exists"], true);
+    assert_eq!(status_json["spent_count"], 2);
+    assert_eq!(status_json["unbroadcast_count"], 1);
+    assert_eq!(status_json["checkpoint_count"], 1);
+
+    let spent_arr = status_json["spent"].as_array().expect("spent array");
+    assert_eq!(spent_arr.len(), 2);
+    assert!(spent_arr.iter().any(|r| {
+        r["kind"] == "tags-80"
+            && r["index"] == 0
+            && r["script_hash"] == hash_broadcast
+            && r["spend_txid"] == spend_txid_broadcast
+            && r["broadcast"] == true
+            && r["has_raw_tx"] == true
+    }));
+    assert!(spent_arr.iter().any(|r| {
+        r["kind"] == "pins-80"
+            && r["index"] == 1
+            && r["script_hash"] == hash_unbroadcast
+            && r["spend_txid"] == spend_txid_unbroadcast
+            && r["broadcast"] == false
+            && r["has_raw_tx"] == true
+    }));
+
+    let cp_arr = status_json["checkpoints"]
+        .as_array()
+        .expect("checkpoints array");
+    assert_eq!(cp_arr.len(), 1);
+    assert_eq!(cp_arr[0]["kind"], "tags-80");
+    assert_eq!(cp_arr[0]["index"], 2);
+    assert_eq!(cp_arr[0]["script_hash"], hash_checkpoint);
+    assert_eq!(cp_arr[0]["tries"], 123_456);
+
+    // 2. Human status output (also check `ledger` alias via separate filter check below)
+    let human_out = run_cli(
+        &["--state-file", state_str, "--color", "never", "status"],
+        None,
+        &[],
+    );
+    assert!(
+        human_out.status.success(),
+        "human status failed: stderr={}",
+        String::from_utf8_lossy(&human_out.stderr)
+    );
+    let human_stdout = String::from_utf8_lossy(&human_out.stdout);
+    let human_stderr = String::from_utf8_lossy(&human_out.stderr);
+    for forbidden in forbidden_secrets {
+        assert!(
+            !human_stdout.contains(forbidden) && !human_stderr.contains(forbidden),
+            "human status leaked forbidden secret/field '{forbidden}'"
+        );
+    }
+    assert!(human_stdout.contains("BROADCAST"));
+    assert!(human_stdout.contains("UNBROADCAST"));
+    let expected_rebroadcast = format!(
+        "pqsb-recover --network regtest --state-file {state_str} broadcast --kind pins-80 --index 1 --script-hash {hash_unbroadcast}"
+    );
+    assert!(
+        human_stdout.contains(&expected_rebroadcast),
+        "expected exact rebroadcast command:\n  {expected_rebroadcast}\nin human status output:\n{human_stdout}"
+    );
+    assert!(human_stdout.contains("123,456"));
+}
+
+#[cfg(feature = "test-lengths")]
+#[test]
+fn prepare_spend_cancel_releases_vault_lock_without_burn_then_executes() {
+    use lygos_qsb::spend::SpendMode;
+    use pqsb_recover::spend::{
+        derive_test_lock, execute_prepared_spend, prepare_test_lock_spend,
+        verify_signed_test_lock_tx,
+    };
+
+    let tmp = TempDir::new("prepare-spend-cancel-lock");
+    let ledger_path = tmp.child("state.json");
+    let mut ledger = LocalLedger::open(ledger_path.clone()).expect("open ledger");
+    let concurrent_ledger = LocalLedger::open(ledger_path.clone()).expect("open concurrent ledger");
+
+    let seed = SeedMaterial::from_mnemonic(ABANDON_MNEMONIC, "").expect("seed");
+    let network = Network::Regtest;
+    let lock_first =
+        derive_test_lock(seed.slip21_key(), network, LockKind::Tags80, 50).expect("lock 1");
+    let spk = lock_first.script_pubkey();
+    let script_hash = lock_first.script_hash();
+
+    let esplora = MockEsploraServer::start(GENESIS_REGTEST);
+    let (funding_tx, funding_vout) =
+        esplora.seed_vault(&spk, &script_hash, &[(200_000, 0)], 0)[0].clone();
+    let backend = EsploraBackend::new(&esplora.url(), Duration::from_secs(5)).expect("backend");
+
+    let (dest_addr, _) = regtest_p2wpkh(0x66);
+    let req = base_spend_request(
+        LockKind::Tags80,
+        50,
+        dest_addr.clone(),
+        None,
+        None,
+        Some(10_000),
+        SpendMode::Fresh,
+    );
+
+    // 1. Prepare spend without executing: inspect SpendReview and verify exclusive vault lock held.
+    let prepared = prepare_test_lock_spend(lock_first, &req, Some(&backend), None, &mut ledger)
+        .expect("prepare_test_lock_spend");
+    let review = prepared.review();
+    assert_eq!(review.network, network);
+    assert_eq!(review.kind, LockKind::Tags80);
+    assert_eq!(review.index, 50);
+    assert_eq!(review.funding_txid, funding_tx.compute_txid());
+    assert_eq!(review.funding_vout, funding_vout);
+    assert_eq!(review.input_sats, 200_000);
+    assert_eq!(review.output_sats, 190_000);
+    assert_eq!(review.change_sats, 0);
+    assert_eq!(review.fee_sats, 10_000);
+    assert!(review.vsize_bound > 0);
+    assert_eq!(
+        review.effective_sat_vb,
+        10_000u64.div_ceil(review.vsize_bound)
+    );
+    assert_eq!(review.destination, dest_addr);
+    assert_eq!(review.spend_mode, SpendMode::Fresh);
+    assert!(!review.dry_run);
+    assert_eq!(prepared.resume_done(), 0);
+
+    // Concurrent lock attempt on the same vault MUST fail while PreparedSpend is alive.
+    let lock_err = concurrent_ledger
+        .lock_vault(network, LockKind::Tags80, 50, &script_hash)
+        .expect_err("concurrent vault lock must fail while PreparedSpend holds VaultLockGuard");
+    assert!(
+        matches!(lock_err, RecoverError::SafetyCheck(_)),
+        "expected SafetyCheck lock conflict, got: {lock_err:?}"
+    );
+
+    // 2. Cancel by dropping PreparedSpend: lock releases cleanly and ZERO burn is recorded.
+    drop(prepared);
+
+    assert!(ledger
+        .find_spent(network, LockKind::Tags80, 50, &script_hash)
+        .is_none());
+    let after_cancel = LocalLedger::open(ledger_path.clone()).expect("reopen ledger after cancel");
+    assert!(after_cancel.all_spent().is_empty());
+    assert!(after_cancel.all_checkpoints().is_empty());
+
+    // 3. Re-prepare and execute: succeeds and produces a Bitcoin Core 26.0 consensus-valid spend.
+    let lock_second =
+        derive_test_lock(seed.slip21_key(), network, LockKind::Tags80, 50).expect("lock 2");
+    let lock_verify =
+        derive_test_lock(seed.slip21_key(), network, LockKind::Tags80, 50).expect("lock verify");
+    let prepared_exec =
+        prepare_test_lock_spend(lock_second, &req, Some(&backend), None, &mut ledger)
+            .expect("second prepare_test_lock_spend after cancel must succeed");
+    let result = execute_prepared_spend(
+        prepared_exec,
+        Some(&backend),
+        None,
+        &mut ledger,
+        &Control::new(),
+        None,
+    )
+    .expect("execute_prepared_spend");
+    assert!(result.broadcast);
+    assert_eq!(result.input_sats, 200_000);
+    assert_eq!(result.output_sats, 190_000);
+    assert_eq!(result.fee_sats, 10_000);
+
+    let signed_tx: Transaction =
+        deserialize(&hex::decode(&result.raw_tx_hex).expect("decode hex")).expect("decode tx");
+    assert!(
+        verify_signed_test_lock_tx(
+            &lock_verify,
+            network,
+            LockKind::Tags80,
+            50,
+            &funding_tx,
+            funding_vout,
+            &signed_tx,
+        )
+        .expect("verify executed prepared spend")
+        .verified
+    );
+    assert_bitcoin_core_consensus_valid(&spk, 200_000, &signed_tx);
+
+    let final_ledger = LocalLedger::open(ledger_path).expect("reopen final ledger");
+    assert!(final_ledger
+        .find_spent(network, LockKind::Tags80, 50, &script_hash)
+        .is_some_and(|r| r.broadcast && r.spend_txid == result.txid.to_string()));
+}
+
+#[test]
+fn cli_ergonomics_non_tty_no_color_and_next_steps_hints() {
+    let tmp = TempDir::new("cli-ergonomics");
+    let watch_path = tmp.child("watch.json");
+    let watch_str = watch_path.to_str().expect("utf8 watch path");
+    let stdin_seed = format!("{ABANDON_MNEMONIC}\n");
+
+    // 1. No subcommand with piped stdin (non-TTY): exits non-zero cleanly and prints usage to stderr.
+    let no_cmd_out = run_cli(&[], Some(""), &[]);
+    assert!(
+        !no_cmd_out.status.success(),
+        "no subcommand on non-TTY must exit non-zero"
+    );
+    let no_cmd_stderr = String::from_utf8_lossy(&no_cmd_out.stderr);
+    assert!(
+        no_cmd_stderr.contains("Usage: pqsb-recover"),
+        "expected CLI usage on stderr, got:\n{no_cmd_stderr}"
+    );
+    assert!(
+        no_cmd_stderr.contains("no subcommand specified"),
+        "expected clear non-TTY error on stderr, got:\n{no_cmd_stderr}"
+    );
+
+    // Prepare funded regtest `tags-80` #0 vault on local MockEsploraServer.
+    let seed = SeedMaterial::from_mnemonic(ABANDON_MNEMONIC, "").expect("seed");
+    let tags0 = derive_vault_info(seed.slip21_key(), Network::Regtest, LockKind::Tags80, 0)
+        .expect("derive tags-80 #0");
+    let esplora = MockEsploraServer::start(GENESIS_REGTEST);
+    esplora.seed_vault(
+        &hex::decode(&tags0.script_pubkey_hex).expect("spk hex"),
+        &tags0.script_hash,
+        &[(175_000, 0)],
+        0,
+    );
+    let esplora_url = esplora.url();
+
+    // 2. `scan` with `NO_COLOR=1`: zero ANSI escape sequences on stdout/stderr, shows `FUNDED`
+    //    and exact `Next steps:` spend command.
+    let scan_out = run_cli(
+        &[
+            "--network",
+            "regtest",
+            "--esplora",
+            &esplora_url,
+            "--seed-stdin",
+            "--no-passphrase",
+            "--no-state",
+            "scan",
+            "--kinds",
+            "tags-80",
+            "--gap-limit",
+            "2",
+        ],
+        Some(&stdin_seed),
+        &[("NO_COLOR", "1")],
+    );
+    assert!(
+        scan_out.status.success(),
+        "scan with NO_COLOR=1 failed: stderr={}",
+        String::from_utf8_lossy(&scan_out.stderr)
+    );
+    let scan_stdout = String::from_utf8_lossy(&scan_out.stdout);
+    let scan_stderr = String::from_utf8_lossy(&scan_out.stderr);
+    assert!(
+        !scan_stdout.contains("\x1b["),
+        "NO_COLOR=1 must suppress ANSI escapes on stdout, got:\n{scan_stdout}"
+    );
+    assert!(
+        !scan_stderr.contains("\x1b["),
+        "NO_COLOR=1 must suppress ANSI escapes on stderr, got:\n{scan_stderr}"
+    );
+    assert!(scan_stdout.contains("FUNDED"));
+    assert!(scan_stdout.contains("Next steps:"));
+    assert!(
+        scan_stdout.contains("pqsb-recover --network regtest spend --kind tags-80 --index 0 --to"),
+        "expected exact next-steps spend hint in scan stdout, got:\n{scan_stdout}"
+    );
+
+    // 3. `scan-watch` on an exported watch bundle prints air-gap `Next steps:` with `--save-offline-utxo`.
+    let export_out = run_cli(
+        &[
+            "--network",
+            "regtest",
+            "--seed-stdin",
+            "--no-passphrase",
+            "--no-state",
+            "export-watch",
+            "--kinds",
+            "tags-80",
+            "--count",
+            "2",
+            "--out",
+            watch_str,
+        ],
+        Some(&stdin_seed),
+        &[("NO_COLOR", "1")],
+    );
+    assert!(
+        export_out.status.success(),
+        "export-watch failed: stderr={}",
+        String::from_utf8_lossy(&export_out.stderr)
+    );
+
+    let scan_watch_out = run_cli(
+        &[
+            "--network",
+            "regtest",
+            "--esplora",
+            &esplora_url,
+            "--no-state",
+            "scan-watch",
+            "--watch-file",
+            watch_str,
+        ],
+        None,
+        &[("NO_COLOR", "1")],
+    );
+    assert!(
+        scan_watch_out.status.success(),
+        "scan-watch failed: stderr={}",
+        String::from_utf8_lossy(&scan_watch_out.stderr)
+    );
+    let sw_stdout = String::from_utf8_lossy(&scan_watch_out.stdout);
+    assert!(!sw_stdout.contains("\x1b["));
+    assert!(sw_stdout.contains("FUNDED"));
+    assert!(sw_stdout.contains("Next steps:"));
+    let expected_airgap_hint = format!(
+        "pqsb-recover --network regtest spend --watch-file {watch_str} --kind tags-80 --index 0 --save-offline-utxo utxo.json"
+    );
+    assert!(
+        sw_stdout.contains(&expected_airgap_hint),
+        "expected air-gap --save-offline-utxo hint:\n  {expected_airgap_hint}\nin scan-watch stdout:\n{sw_stdout}"
+    );
+}
