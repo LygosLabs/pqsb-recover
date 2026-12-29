@@ -854,6 +854,8 @@ fn resolve_funding(
             funding_vout: utxo.vout,
             spent_txo_count,
             history_known: stats.history_known,
+            suggested_fee_rates: None,
+            exported_at_unix: None,
         };
         payload.write_to(save_path)?;
     }

@@ -11,6 +11,7 @@ pub mod cli;
 pub mod error;
 pub mod gpu;
 pub mod ledger;
+pub mod qr;
 pub mod scan;
 pub mod seed;
 pub mod spend;
