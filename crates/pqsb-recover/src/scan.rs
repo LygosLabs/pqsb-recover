@@ -56,6 +56,16 @@ pub struct DiscoveredVault {
     pub warnings: Vec<String>,
 }
 
+/// Progress update emitted before inspecting each vault during a scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanProgress {
+    pub kind: LockKind,
+    pub index: u32,
+    pub vaults_checked: usize,
+    pub funded_found: usize,
+    pub total_hint: Option<usize>,
+}
+
 /// Complete report from scanning vaults against a chain backend.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanReport {
@@ -159,6 +169,23 @@ pub fn scan_vaults(
     opts: &ScanOptions,
     control: &Control,
 ) -> Result<ScanReport> {
+    scan_vaults_with_progress(slip21_key, network, backend, ledger, opts, control, |_| {})
+}
+
+/// Scans all requested lock kinds starting at `opts.start_index` using BIP-44-style gap-limit
+/// discovery, invoking `on_progress` right before inspecting each vault.
+pub fn scan_vaults_with_progress<F>(
+    slip21_key: &[u8; 32],
+    network: Network,
+    backend: &dyn ChainBackend,
+    ledger: &LocalLedger,
+    opts: &ScanOptions,
+    control: &Control,
+    mut on_progress: F,
+) -> Result<ScanReport>
+where
+    F: FnMut(ScanProgress),
+{
     if opts.gap_limit < 1 {
         return Err(RecoverError::InvalidInput(
             "gap_limit must be at least 1".to_owned(),
@@ -177,6 +204,7 @@ pub fn scan_vaults(
     backend.verify_network(network)?;
 
     let mut vaults_checked = 0usize;
+    let mut funded_found = 0usize;
     let mut vaults = Vec::new();
 
     for &kind in &opts.kinds {
@@ -189,6 +217,13 @@ pub fn scan_vaults(
             }
             let lock = VaultLock::derive(slip21_key, network, kind, index)?;
             let (address, spk, script_hash, _, _) = lock_public_fields(&lock, network)?;
+            on_progress(ScanProgress {
+                kind,
+                index,
+                vaults_checked,
+                funded_found,
+                total_hint: None,
+            });
             let (discovered, is_used) = inspect_vault(
                 network,
                 kind,
@@ -201,6 +236,12 @@ pub fn scan_vaults(
             )?;
 
             vaults_checked = vaults_checked.saturating_add(1);
+            if matches!(
+                discovered.status,
+                VaultStatus::Funded | VaultStatus::FundedMultiUtxo
+            ) {
+                funded_found = funded_found.saturating_add(1);
+            }
             if is_used {
                 consecutive_unused = 0;
             } else {
@@ -233,6 +274,21 @@ pub fn scan_watch_bundle(
     ledger: &LocalLedger,
     control: &Control,
 ) -> Result<ScanReport> {
+    scan_watch_bundle_with_progress(bundle, backend, ledger, control, |_| {})
+}
+
+/// Scans every public entry in a [`WatchBundle`] without requiring any seed material,
+/// invoking `on_progress` right before inspecting each vault.
+pub fn scan_watch_bundle_with_progress<F>(
+    bundle: &WatchBundle,
+    backend: &dyn ChainBackend,
+    ledger: &LocalLedger,
+    control: &Control,
+    mut on_progress: F,
+) -> Result<ScanReport>
+where
+    F: FnMut(ScanProgress),
+{
     if bundle.version != WATCH_BUNDLE_VERSION {
         return Err(RecoverError::InvalidInput(format!(
             "unsupported watch bundle version {} (expected {WATCH_BUNDLE_VERSION})",
@@ -246,8 +302,10 @@ pub fn scan_watch_bundle(
     let network = Network::from_label(&bundle.network)?;
     backend.verify_network(network)?;
 
+    let total_hint = Some(bundle.entries.len());
     let mut vaults = Vec::new();
     let mut vaults_checked = 0usize;
+    let mut funded_found = 0usize;
 
     for entry in &bundle.entries {
         if control.is_cancelled() {
@@ -286,6 +344,13 @@ pub fn scan_watch_bundle(
             }
         }
 
+        on_progress(ScanProgress {
+            kind,
+            index: entry.index,
+            vaults_checked,
+            funded_found,
+            total_hint,
+        });
         let (discovered, _) = inspect_vault(
             network,
             kind,
@@ -297,6 +362,12 @@ pub fn scan_watch_bundle(
             ledger,
         )?;
         vaults_checked = vaults_checked.saturating_add(1);
+        if matches!(
+            discovered.status,
+            VaultStatus::Funded | VaultStatus::FundedMultiUtxo
+        ) {
+            funded_found = funded_found.saturating_add(1);
+        }
         if discovered.status != VaultStatus::Unused {
             vaults.push(discovered);
         }

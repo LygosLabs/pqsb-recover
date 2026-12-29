@@ -6,6 +6,7 @@
     reason = "public spend engine types and functions intentionally carry the spend domain prefix"
 )]
 
+use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,7 +24,9 @@ use zeroize::Zeroizing;
 
 use crate::chain::{ChainBackend, SlipstreamRelay};
 use crate::error::{RecoverError, Result};
-use crate::ledger::{LocalLedger, RedactedSecret, SearchCheckpointRecord, SpentVaultRecord};
+use crate::ledger::{
+    LocalLedger, RedactedSecret, SearchCheckpointRecord, SpentVaultRecord, VaultLockGuard,
+};
 use crate::watch::{lock_public_fields, OfflineUtxoFile};
 
 /// Maximum auto-estimated absolute fee (0.05 BTC) permitted without explicit user override.
@@ -74,6 +77,74 @@ pub struct SpendRequest {
     pub allow_high_fee_override: bool,
     pub offline_utxo: Option<OfflineUtxoFile>,
     pub save_offline_utxo_to: Option<PathBuf>,
+}
+
+/// Human-inspectable transaction review summary computed prior to CPU grinding.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpendReview {
+    pub network: Network,
+    pub kind: LockKind,
+    pub index: u32,
+    pub address: Option<String>,
+    pub script_hash: String,
+    pub funding_txid: Txid,
+    pub funding_vout: u32,
+    pub input_sats: u64,
+    pub destination: String,
+    pub output_sats: u64,
+    pub change_address: Option<String>,
+    pub change_sats: u64,
+    pub fee_sats: u64,
+    pub vsize_bound: u64,
+    pub effective_sat_vb: u64,
+    pub spend_mode: SpendMode,
+    pub threads: usize,
+    pub resuming_tries: Option<u64>,
+    pub dry_run: bool,
+    pub broadcast_target: String,
+    pub warnings: Vec<String>,
+}
+
+struct PreparedSpendCore {
+    req: SpendRequest,
+    script_hash: String,
+    funding: Funding,
+    plan: SpendPlan,
+    tpl: SpendTemplate,
+    search_seed: SearchSeed,
+    resume_cp: Option<Checkpoint>,
+    review: SpendReview,
+    vault_lock: Option<VaultLockGuard>,
+}
+
+/// Opaque prepared PQSB spend holding verified funding, fee/output plan, search state,
+/// and the exclusive per-vault file lock across review and execution.
+///
+/// Dropping a `PreparedSpend` without calling [`execute_prepared_spend`] releases the
+/// vault lock cleanly without recording a burn or checkpoint.
+pub struct PreparedSpend {
+    lock: VaultLock,
+    core: PreparedSpendCore,
+}
+
+impl fmt::Debug for PreparedSpend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedSpend")
+            .field("review", &self.core.review)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PreparedSpend {
+    /// Returns the transaction review details computed during preparation.
+    pub fn review(&self) -> &SpendReview {
+        &self.core.review
+    }
+
+    /// Returns the number of prior search tries loaded from a resumable checkpoint (`0` if fresh).
+    pub fn resume_done(&self) -> u64 {
+        self.core.resume_cp.as_ref().map_or_default(|cp| cp.done)
+    }
 }
 
 /// Complete report of an assembled, gate-verified (and optionally broadcast) PQSB spend.
@@ -131,6 +202,7 @@ struct SpendPlan {
     output_sats: u64,
     change_sats: u64,
     fee_sats: u64,
+    vsize_bound: u64,
 }
 
 enum SearchOutcome {
@@ -162,6 +234,36 @@ pub fn derive_vault_info(
         script_bytes,
         lean_cert_verified,
     })
+}
+
+/// Validates inputs, acquires the exclusive per-vault file lock, resolves funding,
+/// computes exact outputs and fees, and checks for a resumable search checkpoint
+/// without starting CPU grinding or recording a spend.
+pub fn prepare_spend(
+    slip21_key: &[u8; 32],
+    req: &SpendRequest,
+    backend: Option<&dyn ChainBackend>,
+    relay: Option<&SlipstreamRelay>,
+    ledger: &mut LocalLedger,
+) -> Result<PreparedSpend> {
+    validate_spend_mode(req)?;
+    let lock = VaultLock::derive(slip21_key, req.network, req.kind, req.index)?;
+    prepare_spend_with_lock(lock, req, backend, relay, ledger)
+}
+
+/// Executes a previously prepared spend: runs PQSB CPU grinding, verifies through
+/// the pure-Rust consensus/policy gate, atomically records the burn in `ledger`,
+/// and optionally broadcasts, releasing the per-vault file lock on completion.
+pub fn execute_prepared_spend(
+    prepared: PreparedSpend,
+    backend: Option<&dyn ChainBackend>,
+    relay: Option<&SlipstreamRelay>,
+    ledger: &mut LocalLedger,
+    control: &Control,
+    search_active: Option<&AtomicBool>,
+) -> Result<SpendResult> {
+    let PreparedSpend { lock, core } = prepared;
+    execute_prepared_core(&lock, core, backend, relay, ledger, control, search_active)
 }
 
 /// Grinds, assembles, verifies through the pure-Rust consensus/policy gate, atomically records
@@ -209,17 +311,8 @@ fn spend_vault_inner(
     control: &Control,
     search_active: Option<&AtomicBool>,
 ) -> Result<SpendResult> {
-    if !req.mode.allowed_for(req.kind.family()) {
-        return Err(RecoverError::InvalidInput(format!(
-            "spend mode '{}' is not allowed for {} ({:?} family); use 'fresh'",
-            req.mode,
-            req.kind.id(),
-            req.kind.family()
-        )));
-    }
-
-    let lock = VaultLock::derive(slip21_key, req.network, req.kind, req.index)?;
-    spend_with_lock(&lock, req, backend, relay, ledger, control, search_active)
+    let prepared = prepare_spend(slip21_key, req, backend, relay, ledger)?;
+    execute_prepared_spend(prepared, backend, relay, ledger, control, search_active)
 }
 
 /// Independently verifies a signed spend transaction against a derived vault and its funding tx.
@@ -296,6 +389,19 @@ pub fn derive_test_lock(
     }
 }
 
+/// Prepares a spend using a pre-derived test-length lock without starting CPU grinding.
+#[cfg(feature = "test-lengths")]
+pub fn prepare_test_lock_spend(
+    lock: VaultLock,
+    req: &SpendRequest,
+    backend: Option<&dyn ChainBackend>,
+    relay: Option<&SlipstreamRelay>,
+    ledger: &mut LocalLedger,
+) -> Result<PreparedSpend> {
+    validate_spend_mode(req)?;
+    prepare_spend_with_lock(lock, req, backend, relay, ledger)
+}
+
 /// Runs the exact production spend pipeline against a pre-derived test-length lock.
 #[cfg(feature = "test-lengths")]
 pub fn spend_test_lock(
@@ -306,15 +412,8 @@ pub fn spend_test_lock(
     ledger: &mut LocalLedger,
     control: &Control,
 ) -> Result<SpendResult> {
-    if !req.mode.allowed_for(req.kind.family()) {
-        return Err(RecoverError::InvalidInput(format!(
-            "spend mode '{}' is not allowed for {} ({:?} family); use 'fresh'",
-            req.mode,
-            req.kind.id(),
-            req.kind.family()
-        )));
-    }
-    spend_with_lock(lock, req, backend, relay, ledger, control, None)
+    let core = prepare_spend_core(lock, req, backend, relay, ledger)?;
+    execute_prepared_core(lock, core, backend, relay, ledger, control, None)
 }
 
 /// Verifies a signed spend transaction against a pre-derived test-length lock.
@@ -435,22 +534,74 @@ fn augment_broadcast_failure(
     }
 }
 
-fn spend_with_lock(
+fn validate_spend_mode(req: &SpendRequest) -> Result<()> {
+    if !req.mode.allowed_for(req.kind.family()) {
+        return Err(RecoverError::InvalidInput(format!(
+            "spend mode '{}' is not allowed for {} ({:?} family); use 'fresh'",
+            req.mode,
+            req.kind.id(),
+            req.kind.family()
+        )));
+    }
+    Ok(())
+}
+
+fn resolved_thread_count(requested: usize) -> usize {
+    if requested > 0 {
+        requested
+    } else {
+        std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
+    }
+}
+
+fn describe_broadcast_target(
+    req: &SpendRequest,
+    backend: Option<&dyn ChainBackend>,
+    relay: Option<&SlipstreamRelay>,
+) -> String {
+    if req.dry_run {
+        return "DRY-RUN / OFFLINE (will not broadcast)".to_owned();
+    }
+    match req.kind.family() {
+        Family::Legacy => match relay {
+            Some(relay_client) => format!("MARA Slipstream ({})", relay_client.origin()),
+            None => "MARA Slipstream".to_owned(),
+        },
+        Family::Pins => match backend.map(ChainBackend::name) {
+            Some("esplora") => "Esplora".to_owned(),
+            Some("bitcoin-rpc") => "Bitcoin Core RPC".to_owned(),
+            Some(other) => other.to_owned(),
+            None => "chain backend".to_owned(),
+        },
+    }
+}
+
+fn prepare_spend_with_lock(
+    lock: VaultLock,
+    req: &SpendRequest,
+    backend: Option<&dyn ChainBackend>,
+    relay: Option<&SlipstreamRelay>,
+    ledger: &mut LocalLedger,
+) -> Result<PreparedSpend> {
+    let core = prepare_spend_core(&lock, req, backend, relay, ledger)?;
+    Ok(PreparedSpend { lock, core })
+}
+
+fn prepare_spend_core(
     lock: &VaultLock,
     req: &SpendRequest,
     backend: Option<&dyn ChainBackend>,
     relay: Option<&SlipstreamRelay>,
     ledger: &mut LocalLedger,
-    control: &Control,
-    search_active: Option<&AtomicBool>,
-) -> Result<SpendResult> {
-    let (_address, expected_spk, script_hash, _script_bytes, _lean_verified) =
+) -> Result<PreparedSpendCore> {
+    validate_spend_mode(req)?;
+    let (address, expected_spk, script_hash, _script_bytes, _lean_verified) =
         lock_public_fields(lock, req.network)?;
     validate_transport_prerequisites(req, backend, relay)?;
 
     // Hold an exclusive per-vault lock and reload on-disk ledger state so two
     // concurrent `pqsb-recover spend` processes cannot race past burn detection.
-    let _vault_lock = ledger.lock_vault(req.network, req.kind, req.index, &script_hash)?;
+    let vault_lock = ledger.lock_vault(req.network, req.kind, req.index, &script_hash)?;
     ledger.reload()?;
 
     let mut warnings = Vec::new();
@@ -475,15 +626,74 @@ fn spend_with_lock(
         tpl = tpl.with_width(width);
     }
 
+    let effective_sat_vb = plan.fee_sats.div_ceil(plan.vsize_bound.max(1));
+    let review = SpendReview {
+        network: req.network,
+        kind: req.kind,
+        index: req.index,
+        address,
+        script_hash: script_hash.clone(),
+        funding_txid: funding.outpoint().txid,
+        funding_vout: funding.outpoint().vout,
+        input_sats: funding.amount(),
+        destination: req.destination.clone(),
+        output_sats: plan.output_sats,
+        change_address: req.change_address.clone(),
+        change_sats: plan.change_sats,
+        fee_sats: plan.fee_sats,
+        vsize_bound: plan.vsize_bound,
+        effective_sat_vb,
+        spend_mode: req.mode,
+        threads: resolved_thread_count(req.threads),
+        resuming_tries: resume_cp.as_ref().map(|cp| cp.done),
+        dry_run: req.dry_run,
+        broadcast_target: describe_broadcast_target(req, backend, relay),
+        warnings,
+    };
+
+    Ok(PreparedSpendCore {
+        req: req.clone(),
+        script_hash,
+        funding,
+        plan,
+        tpl,
+        search_seed,
+        resume_cp,
+        review,
+        vault_lock,
+    })
+}
+
+fn execute_prepared_core(
+    lock: &VaultLock,
+    core: PreparedSpendCore,
+    backend: Option<&dyn ChainBackend>,
+    relay: Option<&SlipstreamRelay>,
+    ledger: &mut LocalLedger,
+    control: &Control,
+    search_active: Option<&AtomicBool>,
+) -> Result<SpendResult> {
+    let PreparedSpendCore {
+        req,
+        script_hash,
+        funding,
+        plan,
+        tpl,
+        search_seed,
+        resume_cp,
+        review,
+        vault_lock: _vault_lock,
+    } = core;
+
     let started = Instant::now();
-    let resumed_done = resume_cp.as_ref().map_or(0, |cp| cp.done);
+    let resumed_done = resume_cp.as_ref().map_or_default(|cp| cp.done);
     let done_before = control.done();
 
     let signed_tx = {
         let _search_guard = SearchActiveGuard::activate(search_active);
         match execute_search_and_assemble(
             lock,
-            req,
+            &req,
             &funding,
             &tpl,
             &search_seed,
@@ -493,7 +703,7 @@ fn spend_with_lock(
             SearchOutcome::Signed(tx) => tx,
             SearchOutcome::Cancelled(cp) => {
                 let record =
-                    build_checkpoint_record(req, &script_hash, &funding, &plan, &search_seed, &cp);
+                    build_checkpoint_record(&req, &script_hash, &funding, &plan, &search_seed, &cp);
                 ledger.save_checkpoint(record)?;
                 return Err(RecoverError::SearchCancelled { tries: cp.done });
             }
@@ -526,8 +736,8 @@ fn spend_with_lock(
     ledger.clear_checkpoint(req.network, req.kind, req.index, &script_hash)?;
 
     let (broadcast, broadcast_via) =
-        broadcast_signed_tx(req, &script_hash, &signed_tx, txid, backend, relay, ledger).map_err(
-            |err| augment_broadcast_failure(err, req, &script_hash, txid, &raw_tx_hex, ledger),
+        broadcast_signed_tx(&req, &script_hash, &signed_tx, txid, backend, relay, ledger).map_err(
+            |err| augment_broadcast_failure(err, &req, &script_hash, txid, &raw_tx_hex, ledger),
         )?;
 
     Ok(SpendResult {
@@ -548,7 +758,7 @@ fn spend_with_lock(
         raw_tx_hex,
         broadcast,
         broadcast_via,
-        warnings,
+        warnings: review.warnings,
     })
 }
 
@@ -830,6 +1040,7 @@ fn build_checked_outputs(
     input_sats: u64,
     send_sats: Option<u64>,
     fee_sats: u64,
+    vsize_bound: u64,
     warnings: &mut Vec<String>,
 ) -> Result<SpendPlan> {
     if fee_sats >= input_sats {
@@ -893,6 +1104,7 @@ fn build_checked_outputs(
         output_sats,
         change_sats,
         fee_sats,
+        vsize_bound,
     })
 }
 
@@ -972,6 +1184,7 @@ fn compute_fee_and_outputs(
         input_sats,
         req.send_sats,
         fee_sats,
+        vsize_bound,
         warnings,
     )
 }
