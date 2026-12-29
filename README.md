@@ -406,6 +406,7 @@ pqsb-recover --json status
 You do not have to trust `pqsb-recover`'s Rust code on faith. The vault derivation specification is completely open, frozen, and pinned by independent Python reference vectors:
 
 - **Normative specification**: [`docs/derivation-v1.md`](docs/derivation-v1.md) — defines SLIP-21 (`"Lygos PQSB"`), vault labels, keyed HMAC-SHA256 streams, scalar window drawing, and the BIP-66 signature-encoding predicate.
+- **BIP working draft**: [`bip-pqsb-derivation`](https://github.com/LygosLabs/bips/blob/bip-pqsb-derivation/bip-pqsb-derivation.md) (unnumbered) — the same derivation for `legacy-124` and `tags-80` only, written for other wallets, with worked examples taken from the vectors below. It does not cover `pins-80`, `mpins-80-dev` or the registry credential.
 - **PQSB v1 vectors & independent Python implementation**:
   - [`crates/lygos-qsb/tests/vectors/pqsb-v1/vectors.json`](crates/lygos-qsb/tests/vectors/pqsb-v1/vectors.json) — 8 derivation cases across all 4 networks, `legacy-124`, `pins-80`, and test layouts, plus 4 byte-exact test-length spends and 6 spec edge-case suites.
   - [`crates/lygos-qsb/tests/vectors/pqsb-v1/gen/gen_vectors.py`](crates/lygos-qsb/tests/vectors/pqsb-v1/gen/gen_vectors.py) — standalone pure-Python implementation of `derivation-v1.md` sharing zero code with Rust.
@@ -426,15 +427,31 @@ cargo test --workspace
 cargo test -p pqsb-recover --features test-lengths
 ```
 
-To regenerate `pqsb-v1/vectors.json` from scratch against Espresso Systems' reference implementation (at revision `944bc93`), run in isolated Python mode and compare byte-for-byte:
+To regenerate both vector files from scratch against Espresso Systems' reference implementation and compare them byte-for-byte, check out [EspressoSystems/PQSB](https://github.com/EspressoSystems/PQSB) at the two pinned revisions. `pqsb-v1` needs a real checkout at `944bc93`, because the generator records `git rev-parse` of that path. `tags113` runs against an extract of `7f04250`:
 
 ```bash
+# A fresh directory each run, so the steps can be repeated.
+work=$(mktemp -d)
+git clone https://github.com/EspressoSystems/PQSB.git "$work/pqsb"
+git -C "$work/pqsb" worktree add --detach "$work/pqsb-944bc93" 944bc93
+mkdir "$work/pqsb-7f04250"
+git -C "$work/pqsb" archive 7f04250 pqai-btc-everything/implementation-app pqsb-lean/scripts \
+  | tar -x -C "$work/pqsb-7f04250"
+
+# pqsb-v1: a few seconds
 python3 -I -B crates/lygos-qsb/tests/vectors/pqsb-v1/gen/gen_vectors.py \
-  /path/to/pqsb/pqai-btc-everything/implementation-app \
+  "$work/pqsb-944bc93/pqai-btc-everything/implementation-app" \
   | diff -u crates/lygos-qsb/tests/vectors/pqsb-v1/vectors.json -
+
+# tags113: about three minutes. On Linux, `unshare -rn` runs it with no network. Drop `unshare -rn` on macOS, where
+# the command does not exist, or where unprivileged user namespaces are disabled.
+unshare -rn python3 -I -B crates/lygos-qsb/tests/vectors/tags113/gen/gen_tags.py "$work/pqsb-7f04250" \
+  | diff -u crates/lygos-qsb/tests/vectors/tags113/vectors.json -
 ```
 
-Any difference in the `derivation` or `spends` sections indicates a bug — version 1 derivation rules never change for funded vaults.
+Empty `diff` output means the files match. Any difference, in any section, is a failure. A difference in `derivation`, `spends` or `scripts` means a bug that would break funded vaults, because version 1 derivation rules never change.
+
+Espresso's code calls `hashlib.new('ripemd160')`, which OpenSSL 3 refuses unless its legacy provider is loaded (`ValueError: unsupported hash type ripemd160`). The generator then falls back to its own RIPEMD-160 and prints a note to stderr. The vectors come out the same either way. With the fallback, though, the generator's HASH160 check against Espresso's compares the same code with itself. To keep that cross-check, load the legacy provider through `OPENSSL_CONF` (a config whose `[provider_sect]` activates both `default` and `legacy`).
 
 ---
 

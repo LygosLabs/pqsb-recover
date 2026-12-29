@@ -6,6 +6,12 @@ fix it. They come from a separate Python implementation of this text, `tests/vec
 shares no code with the Rust. Restore depends on every rule here staying the same. A change of any kind is a new
 derivation version with a new label, never an edit to version 1.
 
+The same derivation for the `legacy-124` and `tags-80` profiles is written up as an unnumbered BIP working draft,
+[bip-pqsb-derivation](https://github.com/LygosLabs/bips/blob/bip-pqsb-derivation/bip-pqsb-derivation.md), for wallets
+that want to recover these vaults without this code. Its worked examples are cases in the vectors here. The BIP does
+not cover `pins-80`, `mpins-80-dev` or the registry credential (section 9). Where the two texts seem to disagree, the
+frozen vectors decide, and the disagreement is a bug in one of the texts.
+
 Spec revision 2 (2026-12-06). Revision 1 had a seed fingerprint (section 6a) that the server used to group a seed's
 vaults. Revision 2 retires it and adds the registry credential (section 9): each vault gets its own key pair from
 the seed, and the server finds a vault by a hash of its key, never by the seed or the account. Sections 1 to 7 are
