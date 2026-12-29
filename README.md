@@ -2,7 +2,7 @@
 
 Independent, zero-Lygos-server self-custody recovery CLI for **Lygos Quantum Vaults (PQSB — Practical Quantum Safe Bitcoin)**.
 
-`pqsb-recover` lets any vault holder discover, inspect, verify, and sweep their Quantum Vaults directly from a BIP-39 mnemonic phrase (and optional BIP-39 passphrase) using only public Bitcoin chain data (Esplora or your own Bitcoin Core node) and local CPU signing (plus automatic Apple Metal GPU acceleration on macOS). It does not contact any Lygos server, registry, or API.
+`pqsb-recover` lets any vault holder discover, inspect, verify, and sweep their Quantum Vaults directly from a BIP-39 mnemonic phrase (and optional BIP-39 passphrase) using only public Bitcoin chain data (Esplora or your own Bitcoin Core node) and local CPU signing (plus automatic Apple Metal GPU acceleration on macOS and Vulkan 1.1 GPU acceleration on Linux and Windows for NVIDIA, AMD, and Intel GPUs). It does not contact any Lygos server, registry, or API.
 
 > [!CAUTION]
 > **Every PQSB vault is strictly one-time.** Broadcasting a spend discloses cryptographic openings from the vault's commitment pool. **Never spend a vault twice**, never attempt RBF/double-spends with different outputs from the same vault, and never re-deposit funds to a previously funded or spent vault script. See [One-Time Spend Safety Rules](#one-time-spend-safety-rules).
@@ -34,13 +34,18 @@ Requires a stable Rust toolchain (`rustc` / `cargo`):
 ```bash
 git clone https://github.com/LygosLabs/pqsb-recover.git
 cd pqsb-recover
+
+# Default build (macOS includes Apple Metal automatically; Linux/Windows build zero-unsafe CPU-only)
 cargo build --release
+
+# Linux / Windows build with Vulkan 1.1 GPU acceleration (requires glslc and Vulkan headers at build time)
+cargo build --release --features vulkan
 ```
 
 The release binary is written to `./target/release/pqsb-recover`. Run `./target/release/pqsb-recover --help` or `./target/release/pqsb-recover <subcommand> --help` for the full flag reference.
 
 > [!TIP]
-> Pre-built release binaries and `SHA256SUMS.txt` checksums are published on the [GitHub Releases](https://github.com/LygosLabs/pqsb-recover/releases) page for Linux (`x86_64`, `aarch64`), macOS (`aarch64`, `x86_64`), and Windows (`x86_64`). Always verify SHA-256 checksums before running downloaded binaries, or build from source.
+> Pre-built release binaries and `SHA256SUMS.txt` checksums are published on the [GitHub Releases](https://github.com/LygosLabs/pqsb-recover/releases) page for Linux (`x86_64`, `aarch64`, with Vulkan GPU support), macOS (`aarch64`, `x86_64`, with Metal GPU support), and Windows (`x86_64`, with Vulkan GPU support). Linux and Windows release binaries load `libvulkan.so.1` / `vulkan-1.dll` dynamically at runtime and fall back automatically to CPU-only signing on machines without a Vulkan driver. Always verify SHA-256 checksums before running downloaded binaries, or build from source.
 
 ### Option 1: Guided Interactive Recovery Wizard (recommended)
 
@@ -73,7 +78,7 @@ For automation, CI, custom pipelines, or air-gapped workflows, invoke subcommand
 - `--json`: emit machine-readable JSON on `stdout` for every command.
 - `--color <auto|always|never>` and `NO_COLOR` / `CLICOLOR_FORCE`: control ANSI color output.
 - `--quiet` / `-q`: suppress non-essential `stderr` progress spinners and next-step hints.
-- `--no-gpu`: disable GPU acceleration and force CPU-only signing (on macOS, CPU + Apple Metal GPU work-stealing is enabled automatically when a Metal device is available).
+- `--no-gpu`: disable GPU acceleration and force CPU-only signing (on macOS, CPU + Apple Metal GPU work-stealing is enabled automatically; on Linux and Windows release binaries or `--features vulkan` builds, CPU + Vulkan 1.1 GPU work-stealing is enabled automatically when a hardware Vulkan GPU is present).
 
 #### 1. Discover funded vaults (`scan`)
 
@@ -192,13 +197,18 @@ Both Standard and Enhanced vaults are fully self-custodial — your BIP-39 seed 
 
 Global flags such as `--network`, `--esplora`, `--rpc-url`, `--state-file`, `--no-state`, `--seed-stdin`, `--seed-file`, `--no-passphrase`, `--no-gpu`, `--json`, `--color <auto|always|never>`, `--quiet` (`-q`), and `--timeout-secs` can be passed before or after any subcommand. `NO_COLOR` (non-empty) disables ANSI colors in `--color auto` mode.
 
-### Hardware Acceleration (CPU + macOS Apple Metal GPU)
+### Hardware Acceleration (CPU + Metal / Vulkan GPU)
 
 - **CPU SHA-256 extensions (all platforms):** Automatically detects and uses `x86-64 SHA-NI` or `ARMv8 SHA-2` instructions at runtime, falling back to portable SHA-256 where unavailable.
 - **macOS Apple Metal GPU (`Combined` CPU + Metal work-stealing):** On macOS (`aarch64-apple-darwin` and `x86_64-apple-darwin`), `pqsb-recover` automatically compiles the embedded Metal compute kernel (`lygos-qsb`), probes ABI v5 compatibility, and runs `lygos-qsb`'s combined CPU + Metal work-stealing engine (~1.8–1.9× faster on Apple Silicon than CPU alone).
-  - If no Metal device is available (such as in a headless VM), `pqsb-recover` falls back seamlessly to CPU-only signing.
+- **Linux & Windows Vulkan 1.1 GPU (`Combined` CPU + Vulkan work-stealing):** Pre-built Linux and Windows release binaries — and source builds compiled with `cargo build --release --features vulkan` (requiring `glslc` and Vulkan headers such as `libvulkan-dev` / `vulkan-headers` on Linux or the LunarG Vulkan SDK on Windows) — accelerate spend grinding on **NVIDIA, AMD, and Intel** Vulkan 1.1+ GPUs:
+  - **Zero link-time Vulkan dependency:** `libvulkan.so.1` (Linux) and `vulkan-1.dll` (Windows) are loaded dynamically at runtime via `dlopen` / `LoadLibraryA`. On headless servers or driverless systems, `pqsb-recover` never fails to start and falls back cleanly to CPU-only signing.
+  - **Discrete GPU priority & software-driver skip:** Automatically prefers discrete GPUs (NVIDIA / AMD) over integrated GPUs and skips CPU software renderers (`llvmpipe` / SwiftShader) so they never compete with native CPU search threads.
+  - **Built-in startup parity gate:** Before registering a Vulkan GPU, `pqsb-recover` runs both the mode 0 ABI v5 shader probe and `lygos-qsb`'s 4-mode `lqsb_gpu_check` GPU-vs-CPU parity verification, rejecting any misbehaving driver automatically.
+- **Fallback, override & safety (all GPU backends):**
+  - If no compatible hardware GPU or driver is available (such as in a headless VM), `pqsb-recover` falls back seamlessly to CPU-only signing.
   - Pass `--no-gpu` on any command (`spend`, `recover`, `doctor`) to disable GPU acceleration and run strictly on the CPU.
-  - GPU shared buffers are wiped via `memset_s` after every dispatch/scan and drained on exit; every candidate returned by the GPU is independently re-verified in Rust and passed through the pure-Rust consensus/policy gate before any spend is released.
+  - GPU shared buffers are wiped after every scan (`memset_s` on macOS Metal, `SecureZeroMemory` on Windows Vulkan, and a volatile zero loop + memory fence on Linux Vulkan), and every candidate returned by a GPU is independently re-verified in Rust and passed through the pure-Rust consensus/policy gate before any spend is released.
 
 ### Supported networks
 
@@ -359,7 +369,7 @@ PQSB vaults are hash-based one-time locks. Every valid spend reveals cryptograph
 
 ### Environment & backend health (`doctor`)
 
-Run `pqsb-recover doctor` before a recovery (or whenever a scan/spend fails) to verify CPU SHA-256 acceleration (`x86-64 SHA-NI` / `ARMv8 SHA-2`), GPU acceleration (macOS Apple Metal ABI v5 probe, or `--no-gpu` / CPU-only status), Lean byte-certificates (`tags-80`, `pins-80`), local ledger permissions, chain backend reachability, genesis block match against `--network`, and live fee estimates:
+Run `pqsb-recover doctor` before a recovery (or whenever a scan/spend fails) to verify CPU SHA-256 acceleration (`x86-64 SHA-NI` / `ARMv8 SHA-2`), GPU acceleration (macOS Apple Metal ABI v5 probe, Linux/Windows Vulkan ABI v5 + 4-mode parity check, or `--no-gpu` / CPU-only status), Lean byte-certificates (`tags-80`, `pins-80`), local ledger permissions, chain backend reachability, genesis block match against `--network`, and live fee estimates:
 
 ```bash
 # Full online diagnostics on mainnet (or pass --network / --esplora / --rpc-url)

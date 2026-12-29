@@ -1412,14 +1412,24 @@ fn check_runtime() -> DoctorCheck {
 
 fn check_gpu(cli: &Cli) -> DoctorCheck {
     match gpu::probe_gpu(cli.no_gpu) {
-        GpuStatus::Active { backend, device } => DoctorCheck {
-            name: "gpu",
-            status: CheckStatus::Pass,
-            detail: format!(
-                "{device} ({backend}, ABI v{} verified)",
-                lygos_qsb::gpu::TABLE_VERSION
-            ),
-        },
+        GpuStatus::Active { backend, device } => {
+            let detail = if backend == "Vulkan" {
+                format!(
+                    "{device} ({backend}, ABI v{} + parity verified)",
+                    lygos_qsb::gpu::TABLE_VERSION
+                )
+            } else {
+                format!(
+                    "{device} ({backend}, ABI v{} verified)",
+                    lygos_qsb::gpu::TABLE_VERSION
+                )
+            };
+            DoctorCheck {
+                name: "gpu",
+                status: CheckStatus::Pass,
+                detail,
+            }
+        }
         GpuStatus::DisabledByFlag => DoctorCheck {
             name: "gpu",
             status: CheckStatus::Pass,
@@ -1428,13 +1438,13 @@ fn check_gpu(cli: &Cli) -> DoctorCheck {
         GpuStatus::Unavailable { reason } => DoctorCheck {
             name: "gpu",
             status: CheckStatus::Warn,
-            detail: format!("Metal unavailable ({reason}); falling back to CPU"),
+            detail: format!("GPU unavailable ({reason}); falling back to CPU"),
         },
         GpuStatus::UnsupportedPlatform => DoctorCheck {
             name: "gpu",
             status: CheckStatus::Pass,
             detail: format!(
-                "CPU-only on {}/{} (Metal GPU supported on macOS)",
+                "CPU-only on {}/{} (macOS uses Metal; rebuild Linux/Windows with --features vulkan or use release binary for Vulkan GPU)",
                 env::consts::OS,
                 env::consts::ARCH
             ),
@@ -1746,7 +1756,7 @@ fn init_spend_gpu_session(cli: &Cli, stderr_style: Style) -> gpu::GpuSession {
     if !cli.json && !cli.quiet {
         if let GpuStatus::Unavailable { reason } = session.status() {
             eprintln!(
-                "{} Metal GPU unavailable ({reason}); falling back to CPU-only signing.",
+                "{} GPU unavailable ({reason}); falling back to CPU-only signing.",
                 stderr_style.yellow("Note:")
             );
         }

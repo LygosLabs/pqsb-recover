@@ -31,6 +31,11 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
+      - name: Install Vulkan build dependencies (glslc + headers)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y glslc libvulkan-dev
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 
@@ -54,6 +59,113 @@ jobs:
 
       - name: Run pqsb-recover test-lengths suite
         run: cargo test -p pqsb-recover --features test-lengths
+
+      - name: Run Clippy (production targets, Linux Vulkan)
+        run: cargo clippy -p pqsb-recover --features vulkan --lib --bins -- -D warnings
+
+      - name: Run Clippy (tests, examples, benches, Linux Vulkan)
+        run: >-
+          cargo clippy -p pqsb-recover --features vulkan --tests --benches --examples --
+          -D warnings
+          -A unknown_lints
+          -A clippy::unwrap_used
+          -A clippy::expect_used
+          -A clippy::panic
+          -A clippy::indexing_slicing
+          -A clippy::too_many_lines
+          -A clippy::assert_is_empty
+
+      - name: Run pqsb-recover unit tests (Linux Vulkan, headless CPU fallback)
+        run: cargo test -p pqsb-recover --features vulkan --lib
+
+      - name: Build release binary (ThinLTO + Vulkan dynamic linkage check)
+        run: |
+          cargo build --release --locked --features vulkan --bin pqsb-recover
+          if ldd target/release/pqsb-recover | grep -q libvulkan; then
+            echo "error: release binary must load libvulkan dynamically, not via DT_NEEDED" >&2
+            ldd target/release/pqsb-recover >&2
+            exit 1
+          fi
+
+  windows:
+    name: Windows Vulkan Build, Clippy & Tests
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy (default CPU-only Windows target, zero SDK)
+        run: cargo clippy -p pqsb-recover --lib --bins -- -D warnings
+
+      - name: Install pinned LunarG Vulkan SDK (SHA-256 verified, copy_only)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "1.4.370.0"
+          $expectedSha = "05b984f7279c82b5e4cee9db326ade1f759230fa07a37f5f1f486f158f3a4102"
+          $installer = Join-Path $env:RUNNER_TEMP "vulkansdk-windows-X64-$ver.exe"
+          $sdkDir = Join-Path $env:RUNNER_TEMP "VulkanSDK"
+          Invoke-WebRequest -Uri "https://sdk.lunarg.com/sdk/download/$ver/windows/vulkansdk-windows-X64-$ver.exe" -OutFile $installer
+          $actualSha = (Get-FileHash -Algorithm SHA256 -Path $installer).Hash.ToLowerInvariant()
+          if ($actualSha -ne $expectedSha) {
+            throw "Vulkan SDK SHA-256 mismatch: expected $expectedSha, got $actualSha"
+          }
+          $proc = Start-Process -FilePath $installer -ArgumentList "--root", $sdkDir, "--accept-licenses", "--default-answer", "--confirm-command", "install", "copy_only=1" -Wait -PassThru
+          if ($proc.ExitCode -ne 0) {
+            throw "Vulkan SDK installer failed with exit code $($proc.ExitCode)"
+          }
+          Remove-Item -Force $installer
+          $glslc = Get-ChildItem -Path $sdkDir -Filter "glslc.exe" -Recurse | Select-Object -First 1
+          if (-not $glslc) {
+            throw "glslc.exe not found under $sdkDir"
+          }
+          $sdkRoot = Split-Path -Parent (Split-Path -Parent $glslc.FullName)
+          if (-not (Test-Path (Join-Path $sdkRoot "Include\vulkan\vulkan.h"))) {
+            throw "vulkan.h not found under $sdkRoot\Include\vulkan"
+          }
+          "VULKAN_SDK=$sdkRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Run Clippy (production targets, Windows Vulkan)
+        run: cargo clippy -p pqsb-recover --features vulkan --lib --bins -- -D warnings
+
+      - name: Run Clippy (tests, examples, benches, Windows Vulkan)
+        run: >-
+          cargo clippy -p pqsb-recover --features vulkan --tests --benches --examples --
+          -D warnings
+          -A unknown_lints
+          -A clippy::unwrap_used
+          -A clippy::expect_used
+          -A clippy::panic
+          -A clippy::indexing_slicing
+          -A clippy::too_many_lines
+          -A clippy::assert_is_empty
+
+      - name: Run pqsb-recover unit tests (Windows Vulkan, headless CPU fallback)
+        run: cargo test -p pqsb-recover --features vulkan --lib
+
+      - name: Build release binary (ThinLTO + Windows Vulkan dynamic linkage check)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo build --release --locked --features vulkan --bin pqsb-recover
+          $dumpbin = Get-ChildItem -Path "${env:ProgramFiles}\Microsoft Visual Studio" -Filter "dumpbin.exe" -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match 'Hostx64\\x64\\dumpbin\.exe$' } |
+            Select-Object -First 1
+          if (-not $dumpbin) {
+            throw "dumpbin.exe not found to verify Windows dynamic Vulkan loading"
+          }
+          $deps = & $dumpbin.FullName /dependents "target\release\pqsb-recover.exe" | Out-String
+          if ($deps -match '(?i)vulkan-1\.dll') {
+            throw "Windows release binary must load vulkan-1.dll dynamically, not via PE import table:`n$deps"
+          }
 
   macos:
     name: macOS Metal Build, Clippy & Tests

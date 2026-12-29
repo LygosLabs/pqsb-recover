@@ -22,7 +22,7 @@ Extracts:
     -> crates/pqsb-recover/native/metal/ (when present in the upstream ref)
 
 from <source-repo-path> at [git-ref] (default: HEAD), then verifies the synced
-crate, Metal ABI version lockstep, and derivation vectors with Cargo and Python 3.
+crate, Metal & Vulkan ABI version lockstep, and derivation vectors with Cargo and Python 3.
 EOF
 }
 
@@ -110,20 +110,38 @@ elif [[ -d "$REPO_ROOT/crates/pqsb-recover/native/metal" ]]; then
     exit 1
 fi
 
+RUST_TABLE_VER="$(awk '/^pub const TABLE_VERSION: u32 = [0-9]+;$/ { sub(/.*= /, ""); sub(/;/, ""); print; exit }' "$REPO_ROOT/crates/lygos-qsb/src/gpu.rs")"
+RUST_HOST_ABI="$(awk '/^pub const HOST_ABI_VERSION: u32 = [0-9]+;$/ { sub(/.*= /, ""); sub(/;/, ""); print; exit }' "$REPO_ROOT/crates/lygos-qsb/src/gpu/ffi.rs")"
+
+if [[ -f "$REPO_ROOT/crates/pqsb-recover/native/metal/lqsb_gpu.h" ]]; then
+    SHARED_HOST_ABI="$(awk '/^#define LQSB_HOST_ABI_VERSION [0-9]+u$/ { gsub(/u$/, "", $3); print $3; exit }' "$REPO_ROOT/crates/pqsb-recover/native/metal/lqsb_gpu.h")"
+    if [[ -z "$RUST_HOST_ABI" || -z "$SHARED_HOST_ABI" || "$RUST_HOST_ABI" != "$SHARED_HOST_ABI" ]]; then
+        echo "error: GPU host ABI mismatch: lygos-qsb HOST_ABI_VERSION=${RUST_HOST_ABI:-?} vs lqsb_gpu.h LQSB_HOST_ABI_VERSION=${SHARED_HOST_ABI:-?}" >&2
+        exit 1
+    fi
+fi
+
 if [[ -f "$REPO_ROOT/crates/pqsb-recover/native/metal/LQSBMetal.m" ]]; then
-    RUST_TABLE_VER="$(awk '/^pub const TABLE_VERSION: u32 = [0-9]+;$/ { sub(/.*= /, ""); sub(/;/, ""); print; exit }' "$REPO_ROOT/crates/lygos-qsb/src/gpu.rs")"
     METAL_ABI_VER="$(awk '/^#define LQSB_KERNEL_ABI_VERSION [0-9]+u$/ { gsub(/u$/, "", $3); print $3; exit }' "$REPO_ROOT/crates/pqsb-recover/native/metal/LQSBMetal.m")"
     if [[ -z "$RUST_TABLE_VER" || -z "$METAL_ABI_VER" || "$RUST_TABLE_VER" != "$METAL_ABI_VER" ]]; then
         echo "error: Metal kernel ABI mismatch: lygos-qsb TABLE_VERSION=${RUST_TABLE_VER:-?} vs LQSBMetal.m LQSB_KERNEL_ABI_VERSION=${METAL_ABI_VER:-?}" >&2
         exit 1
     fi
-    RUST_HOST_ABI="$(awk '/^pub const HOST_ABI_VERSION: u32 = [0-9]+;$/ { sub(/.*= /, ""); sub(/;/, ""); print; exit }' "$REPO_ROOT/crates/lygos-qsb/src/gpu/ffi.rs")"
-    METAL_HOST_ABI="$(awk '/^#define LQSB_HOST_ABI_VERSION [0-9]+u$/ { gsub(/u$/, "", $3); print $3; exit }' "$REPO_ROOT/crates/pqsb-recover/native/metal/lqsb_gpu.h")"
-    if [[ -z "$RUST_HOST_ABI" || -z "$METAL_HOST_ABI" || "$RUST_HOST_ABI" != "$METAL_HOST_ABI" ]]; then
-        echo "error: Metal host ABI mismatch: lygos-qsb HOST_ABI_VERSION=${RUST_HOST_ABI:-?} vs lqsb_gpu.h LQSB_HOST_ABI_VERSION=${METAL_HOST_ABI:-?}" >&2
+    echo "Verified Metal ABI lockstep: TABLE_VERSION=${RUST_TABLE_VER}, HOST_ABI_VERSION=${RUST_HOST_ABI}"
+fi
+
+if [[ -f "$REPO_ROOT/crates/pqsb-recover/native/vulkan/Vulkan.cpp" ]]; then
+    if [[ ! -f "$REPO_ROOT/crates/lygos-qsb/vulkan/search.comp" ]]; then
+        echo "error: crates/lygos-qsb/vulkan/search.comp missing while native/vulkan/Vulkan.cpp exists" >&2
         exit 1
     fi
-    echo "Verified Metal ABI lockstep: TABLE_VERSION=${RUST_TABLE_VER}, HOST_ABI_VERSION=${RUST_HOST_ABI}"
+    VULKAN_SHADER_VER="$(awk '/^const uint TABLE_VERSION = [0-9]+u;$/ { sub(/.*= /, ""); sub(/u;$/, ""); print; exit }' "$REPO_ROOT/crates/lygos-qsb/vulkan/search.comp")"
+    VULKAN_HOST_VER="$(awk '/^constexpr uint32_t version = [0-9]+;$/ { sub(/.*= /, ""); sub(/;$/, ""); print; exit }' "$REPO_ROOT/crates/pqsb-recover/native/vulkan/Vulkan.cpp")"
+    if [[ -z "$RUST_TABLE_VER" || -z "$VULKAN_SHADER_VER" || -z "$VULKAN_HOST_VER" || "$RUST_TABLE_VER" != "$VULKAN_SHADER_VER" || "$RUST_TABLE_VER" != "$VULKAN_HOST_VER" ]]; then
+        echo "error: Vulkan ABI mismatch: lygos-qsb TABLE_VERSION=${RUST_TABLE_VER:-?} vs search.comp=${VULKAN_SHADER_VER:-?} vs Vulkan.cpp=${VULKAN_HOST_VER:-?}" >&2
+        exit 1
+    fi
+    echo "Verified Vulkan ABI lockstep: TABLE_VERSION=${RUST_TABLE_VER}, HOST_ABI_VERSION=${RUST_HOST_ABI}"
 fi
 
 echo ""

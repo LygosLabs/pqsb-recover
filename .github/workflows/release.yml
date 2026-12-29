@@ -24,33 +24,53 @@ jobs:
             archive: tar.gz
             bin_ext: ""
             strip_cmd: strip
+            readelf_cmd: readelf
             cross_linux_arm64: false
+            linux_vulkan: true
+            windows_vulkan: false
+            cargo_features: "--features vulkan"
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-latest
             archive: tar.gz
             bin_ext: ""
             strip_cmd: aarch64-linux-gnu-strip
+            readelf_cmd: aarch64-linux-gnu-readelf
             cross_linux_arm64: true
+            linux_vulkan: true
+            windows_vulkan: false
+            cargo_features: "--features vulkan"
           - target: aarch64-apple-darwin
             os: macos-latest
             archive: tar.gz
             bin_ext: ""
             strip_cmd: ""
+            readelf_cmd: ""
             cross_linux_arm64: false
+            linux_vulkan: false
+            windows_vulkan: false
+            cargo_features: ""
             macos_deployment_target: "11.0"
           - target: x86_64-apple-darwin
             os: macos-latest
             archive: tar.gz
             bin_ext: ""
             strip_cmd: ""
+            readelf_cmd: ""
             cross_linux_arm64: false
+            linux_vulkan: false
+            windows_vulkan: false
+            cargo_features: ""
             macos_deployment_target: "11.0"
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             archive: zip
             bin_ext: ".exe"
             strip_cmd: ""
+            readelf_cmd: ""
             cross_linux_arm64: false
+            linux_vulkan: false
+            windows_vulkan: true
+            cargo_features: "--features vulkan"
 
     steps:
       - name: Checkout repository
@@ -66,19 +86,81 @@ jobs:
         with:
           key: release-${{ matrix.target }}
 
-      - name: Install Linux aarch64 cross-compiler
+      - name: Install Linux Vulkan build dependencies (x86_64)
+        if: matrix.linux_vulkan && !matrix.cross_linux_arm64
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y glslc libvulkan-dev
+
+      - name: Install Linux aarch64 cross-compiler and Vulkan build dependencies
         if: matrix.cross_linux_arm64
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+          sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu binutils-aarch64-linux-gnu glslc libvulkan-dev
+
+      - name: Install pinned LunarG Vulkan SDK (SHA-256 verified, copy_only)
+        if: matrix.windows_vulkan
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "1.4.370.0"
+          $expectedSha = "05b984f7279c82b5e4cee9db326ade1f759230fa07a37f5f1f486f158f3a4102"
+          $installer = Join-Path $env:RUNNER_TEMP "vulkansdk-windows-X64-$ver.exe"
+          $sdkDir = Join-Path $env:RUNNER_TEMP "VulkanSDK"
+          Invoke-WebRequest -Uri "https://sdk.lunarg.com/sdk/download/$ver/windows/vulkansdk-windows-X64-$ver.exe" -OutFile $installer
+          $actualSha = (Get-FileHash -Algorithm SHA256 -Path $installer).Hash.ToLowerInvariant()
+          if ($actualSha -ne $expectedSha) {
+            throw "Vulkan SDK SHA-256 mismatch: expected $expectedSha, got $actualSha"
+          }
+          $proc = Start-Process -FilePath $installer -ArgumentList "--root", $sdkDir, "--accept-licenses", "--default-answer", "--confirm-command", "install", "copy_only=1" -Wait -PassThru
+          if ($proc.ExitCode -ne 0) {
+            throw "Vulkan SDK installer failed with exit code $($proc.ExitCode)"
+          }
+          Remove-Item -Force $installer
+          $glslc = Get-ChildItem -Path $sdkDir -Filter "glslc.exe" -Recurse | Select-Object -First 1
+          if (-not $glslc) {
+            throw "glslc.exe not found under $sdkDir"
+          }
+          $sdkRoot = Split-Path -Parent (Split-Path -Parent $glslc.FullName)
+          if (-not (Test-Path (Join-Path $sdkRoot "Include\vulkan\vulkan.h"))) {
+            throw "vulkan.h not found under $sdkRoot\Include\vulkan"
+          }
+          "VULKAN_SDK=$sdkRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Build release binary
         env:
           CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
           AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
           MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos_deployment_target }}
-        run: cargo build --release --locked --bin pqsb-recover --target ${{ matrix.target }}
+        run: cargo build --release --locked ${{ matrix.cargo_features }} --bin pqsb-recover --target ${{ matrix.target }}
+
+      - name: Verify dynamic Vulkan loading (Linux)
+        if: matrix.readelf_cmd != ''
+        shell: bash
+        run: |
+          if ${{ matrix.readelf_cmd }} -d "target/${{ matrix.target }}/release/pqsb-recover" | grep -q libvulkan; then
+            echo "error: Linux release binary must not link libvulkan via DT_NEEDED" >&2
+            ${{ matrix.readelf_cmd }} -d "target/${{ matrix.target }}/release/pqsb-recover" >&2
+            exit 1
+          fi
+
+      - name: Verify dynamic Vulkan loading (Windows)
+        if: matrix.windows_vulkan
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dumpbin = Get-ChildItem -Path "${env:ProgramFiles}\Microsoft Visual Studio" -Filter "dumpbin.exe" -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match 'Hostx64\\x64\\dumpbin\.exe$' } |
+            Select-Object -First 1
+          if (-not $dumpbin) {
+            throw "dumpbin.exe not found to verify Windows dynamic Vulkan loading"
+          }
+          $deps = & $dumpbin.FullName /dependents "target\${{ matrix.target }}\release\pqsb-recover.exe" | Out-String
+          if ($deps -match '(?i)vulkan-1\.dll') {
+            throw "Windows release binary must load vulkan-1.dll dynamically, not via PE import table:`n$deps"
+          }
 
       - name: Strip binary (Unix)
         if: matrix.strip_cmd != ''

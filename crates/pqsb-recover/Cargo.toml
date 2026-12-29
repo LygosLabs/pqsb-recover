@@ -37,6 +37,9 @@ lygos-qsb = { path = "../lygos-qsb", features = ["test-lengths"] }
 default = []
 # Exposes fast test-length helpers for integration tests only.
 test-lengths = ["lygos-qsb/test-lengths"]
+# Compiles the Vulkan 1.1 compute backend for Linux/Windows (requires glslc and Vulkan headers at build time;
+# loads libvulkan.so.1 / vulkan-1.dll dynamically at runtime with automatic CPU fallback).
+vulkan = []
 
 [lints]
 workspace = true

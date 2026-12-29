@@ -1,12 +1,14 @@
 //! Cross-platform GPU acceleration management for PQSB spend grinding.
 //!
-//! On macOS, initializes, ABI-probes, and registers the vendored Apple Metal
-//! compute backend (`LQSBMetal.m`) with `lygos_qsb::gpu`, enabling combined
-//! CPU + Metal work-stealing searches. On non-macOS platforms, reports
-//! [`GpuStatus::UnsupportedPlatform`] cleanly with zero `unsafe` code.
-//!
-//! Structured with backend-specific submodules so future GPU backends (such as
-//! Vulkan on Linux/Windows) can slot in alongside `metal_impl`.
+//! - On macOS, initializes, ABI-probes, and registers the vendored Apple Metal
+//!   compute backend (`LQSBMetal.m`) with `lygos_qsb::gpu`, enabling combined
+//!   CPU + Metal work-stealing searches.
+//! - On Linux and Windows when built with `--features vulkan`, dynamically loads
+//!   `libvulkan.so.1` / `vulkan-1.dll`, runs the mode 0 ABI probe and 4-mode
+//!   `lqsb_gpu_check` GPU-vs-CPU parity verification via `Vulkan.cpp`, and
+//!   registers the backend for combined CPU + Vulkan searches.
+//! - On default Linux/Windows builds (without `--features vulkan`) or other
+//!   platforms, reports [`GpuStatus::UnsupportedPlatform`] with zero `unsafe` code.
 
 use serde::{Deserialize, Serialize};
 
@@ -47,6 +49,8 @@ pub struct GpuSession {
     status: GpuStatus,
     #[cfg(target_os = "macos")]
     _inner: Option<std::sync::Arc<metal_impl::MetalInner>>,
+    #[cfg(pqsb_vulkan)]
+    _vulkan: Option<std::sync::Arc<vulkan_impl::VulkanInner>>,
 }
 
 impl GpuSession {
@@ -82,6 +86,8 @@ pub fn init_gpu(disable_gpu: bool) -> GpuSession {
             status: GpuStatus::DisabledByFlag,
             #[cfg(target_os = "macos")]
             _inner: None,
+            #[cfg(pqsb_vulkan)]
+            _vulkan: None,
         };
     }
 
@@ -102,7 +108,24 @@ pub fn init_gpu(disable_gpu: bool) -> GpuSession {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(pqsb_vulkan)]
+    {
+        match vulkan_impl::acquire() {
+            Ok(inner) => GpuSession {
+                status: GpuStatus::Active {
+                    backend: "Vulkan".to_owned(),
+                    device: inner.device().to_owned(),
+                },
+                _vulkan: Some(inner),
+            },
+            Err(reason) => GpuSession {
+                status: GpuStatus::Unavailable { reason },
+                _vulkan: None,
+            },
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", pqsb_vulkan)))]
     {
         GpuSession {
             status: GpuStatus::UnsupportedPlatform,
@@ -315,6 +338,178 @@ mod metal_impl {
     }
 }
 
+#[cfg(pqsb_vulkan)]
+mod vulkan_impl {
+    #![allow(
+        unsafe_code,
+        reason = "Linux/Windows C FFI boundary to the vendored Vulkan.cpp Vulkan 1.1 compute backend"
+    )]
+
+    use std::ffi::{c_char, CStr};
+    use std::fmt;
+    use std::ptr;
+    use std::sync::{Arc, Mutex, PoisonError, Weak};
+
+    /// Process-wide Vulkan engine singleton guard so concurrent or nested
+    /// `init_gpu`/`probe_gpu` calls share one registered backend instead of
+    /// clobbering `lygos_qsb::gpu::ffi::REGISTERED`.
+    static ACTIVE_VULKAN: Mutex<Weak<VulkanInner>> = Mutex::new(Weak::new());
+
+    #[repr(C)]
+    struct Vulkan {
+        _opaque: [u8; 0],
+    }
+
+    extern "C" {
+        fn prepareVulkanWithError(
+            state: *const c_char,
+            err: *mut c_char,
+            err_len: usize,
+        ) -> *mut Vulkan;
+        fn deviceName(handle: *mut Vulkan) -> *const c_char;
+        fn registerVulkan(handle: *mut Vulkan) -> bool;
+        fn setActive(handle: *mut Vulkan, active: bool);
+        fn setSigning(handle: *mut Vulkan, signing: bool);
+        fn destroyVulkan(handle: *mut Vulkan);
+    }
+
+    struct VulkanHandle {
+        raw: *mut Vulkan,
+    }
+
+    impl fmt::Debug for VulkanHandle {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("VulkanHandle").finish_non_exhaustive()
+        }
+    }
+
+    // SAFETY: `Vulkan.cpp` synchronizes registration, activity flags, and per-scan
+    // execution behind internal mutexes and atomics; `destroyVulkan` is thread-safe.
+    unsafe impl Send for VulkanHandle {}
+    // SAFETY: As above; concurrent scan and lifecycle calls are synchronized internally.
+    unsafe impl Sync for VulkanHandle {}
+
+    impl Drop for VulkanHandle {
+        fn drop(&mut self) {
+            // SAFETY: `self.raw` is owned exclusively by this handle and destroyed exactly once.
+            // `destroyVulkan` stops and detaches the backend before deleting the handle while
+            // any in-flight scan keeps its own `shared_ptr<Engine>`.
+            unsafe { destroyVulkan(self.raw) };
+        }
+    }
+
+    #[derive(Debug)]
+    pub(super) struct VulkanInner {
+        handle: Option<VulkanHandle>,
+        device: String,
+    }
+
+    impl VulkanInner {
+        pub(super) fn device(&self) -> &str {
+            &self.device
+        }
+    }
+
+    impl Drop for VulkanInner {
+        fn drop(&mut self) {
+            // Serialize teardown with `acquire()` so a concurrent caller cannot
+            // register a fresh engine while the outgoing one is unregistering.
+            let _guard = ACTIVE_VULKAN.lock().unwrap_or_else(PoisonError::into_inner);
+            drop(self.handle.take());
+        }
+    }
+
+    fn read_c_error(err: &mut [c_char; 256]) -> String {
+        if let Some(last) = err.last_mut() {
+            *last = 0;
+        }
+        // SAFETY: `err` is an initialized 256-byte buffer whose final byte is NUL.
+        let msg = unsafe { CStr::from_ptr(err.as_ptr()) }
+            .to_string_lossy()
+            .trim()
+            .to_owned();
+        if msg.is_empty() {
+            "unknown Vulkan error".to_owned()
+        } else {
+            msg
+        }
+    }
+
+    fn anchor_ffi_exports() {
+        // Keep all five `lygos_qsb::gpu::ffi` C-ABI callbacks live under thin LTO and
+        // linker GC so `liblqsb_vulkan.a` always resolves them cleanly.
+        let register_fn: unsafe extern "C" fn(*const lygos_qsb::gpu::ffi::LqsbGpuBackend) -> i32 =
+            lygos_qsb::gpu::ffi::lqsb_gpu_register;
+        let check_fn: unsafe extern "C" fn(*const lygos_qsb::gpu::ffi::LqsbGpuBackend) -> i32 =
+            lygos_qsb::gpu::ffi::lqsb_gpu_check;
+        let unregister_fn: extern "C" fn() = lygos_qsb::gpu::ffi::lqsb_gpu_unregister;
+        let thermal_fn: extern "C" fn(u32) = lygos_qsb::gpu::ffi::lqsb_gpu_set_thermal;
+        let version_fn: extern "C" fn() -> u32 = lygos_qsb::gpu::ffi::lqsb_gpu_table_version;
+        let _ =
+            std::hint::black_box((register_fn, check_fn, unregister_fn, thermal_fn, version_fn));
+    }
+
+    pub(super) fn acquire() -> Result<Arc<VulkanInner>, String> {
+        let mut active = ACTIVE_VULKAN.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(existing) = active.upgrade() {
+            return Ok(existing);
+        }
+
+        let (handle, device) = init_fresh()?;
+        let inner = Arc::new(VulkanInner {
+            handle: Some(handle),
+            device,
+        });
+        *active = Arc::downgrade(&inner);
+        Ok(inner)
+    }
+
+    fn init_fresh() -> Result<(VulkanHandle, String), String> {
+        anchor_ffi_exports();
+
+        let mut err: [c_char; 256] = [0; 256];
+        // SAFETY: NULL `state` disables crash-marker files on desktop CLI; `err` is a valid
+        // writable buffer of length `err.len()`. Runs mode 0 ABI probe and 4-mode `lqsb_gpu_check`.
+        let raw = unsafe { prepareVulkanWithError(ptr::null(), err.as_mut_ptr(), err.len()) };
+        if raw.is_null() {
+            return Err(read_c_error(&mut err));
+        }
+
+        let handle = VulkanHandle { raw };
+
+        // SAFETY: `handle.raw` is a live `Vulkan` handle created by `prepareVulkanWithError`.
+        unsafe {
+            setSigning(handle.raw, true);
+            setActive(handle.raw, true);
+        }
+
+        // SAFETY: `handle.raw` is a live, parity-verified `Vulkan` handle.
+        if !unsafe { registerVulkan(handle.raw) } {
+            return Err("failed to register Vulkan GPU backend with lygos-qsb".to_owned());
+        }
+
+        // SAFETY: `handle.raw` is a live `Vulkan` handle; `deviceName` returns a
+        // NUL-terminated string owned by the engine (or NULL if the device was lost).
+        let name_ptr = unsafe { deviceName(handle.raw) };
+        let device = if name_ptr.is_null() {
+            "Vulkan GPU".to_owned()
+        } else {
+            // SAFETY: `name_ptr` is non-null and NUL-terminated for the lifetime of `handle.raw`.
+            let parsed = unsafe { CStr::from_ptr(name_ptr) }
+                .to_string_lossy()
+                .trim()
+                .to_owned();
+            if parsed.is_empty() {
+                "Vulkan GPU".to_owned()
+            } else {
+                parsed
+            }
+        };
+
+        Ok((handle, device))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -329,13 +524,21 @@ mod tests {
             .label(),
             "Metal (Apple M4 Pro)"
         );
+        assert_eq!(
+            GpuStatus::Active {
+                backend: "Vulkan".to_owned(),
+                device: "NVIDIA GeForce RTX 3080".to_owned(),
+            }
+            .label(),
+            "Vulkan (NVIDIA GeForce RTX 3080)"
+        );
         assert_eq!(GpuStatus::DisabledByFlag.label(), "disabled (--no-gpu)");
         assert_eq!(
             GpuStatus::Unavailable {
-                reason: "no Metal device".to_owned(),
+                reason: "no GPU device".to_owned(),
             }
             .label(),
-            "unavailable (no Metal device)"
+            "unavailable (no GPU device)"
         );
         assert_eq!(
             GpuStatus::UnsupportedPlatform.label(),
@@ -343,8 +546,13 @@ mod tests {
         );
     }
 
+    static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn disable_gpu_flag_skips_initialization_and_reports_inactive() {
+        let _guard = GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let session = init_gpu(true);
         assert_eq!(session.status(), &GpuStatus::DisabledByFlag);
         assert!(!session.is_active());
@@ -354,13 +562,16 @@ mod tests {
 
     #[test]
     fn probe_gpu_never_panics_and_cleans_up_registration() {
+        let _guard = GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let status = probe_gpu(false);
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", pqsb_vulkan))]
         assert!(matches!(
             status,
             GpuStatus::Active { .. } | GpuStatus::Unavailable { .. }
         ));
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", pqsb_vulkan)))]
         assert_eq!(status, GpuStatus::UnsupportedPlatform);
 
         // `probe_gpu` must leave no lingering GPU backend registered.
@@ -369,6 +580,9 @@ mod tests {
 
     #[test]
     fn nested_probe_preserves_live_session_registration() {
+        let _guard = GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let session = init_gpu(false);
         let nested = probe_gpu(false);
         assert_eq!(&nested, session.status());
