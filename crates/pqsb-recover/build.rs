@@ -30,10 +30,39 @@ fn main() {
     }
 }
 
+fn assert_file_contains(path: &str, needle: &str, label: &str) {
+    let contents = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(err) => fail(&format!("failed to read {path} for {label} check: {err}")),
+    };
+    if !contents.contains(needle) {
+        fail(&format!(
+            "{path} does not match lygos-qsb {label} (expected `{needle}`)"
+        ));
+    }
+}
+
 fn build_metal() {
     println!("cargo:rerun-if-changed=native/metal/LQSBMetal.m");
     println!("cargo:rerun-if-changed=native/metal/LQSBMetal.h");
     println!("cargo:rerun-if-changed=native/metal/lqsb_gpu.h");
+
+    assert_file_contains(
+        "native/metal/lqsb_gpu.h",
+        &format!(
+            "#define LQSB_HOST_ABI_VERSION {}u",
+            lygos_qsb::gpu::ffi::HOST_ABI_VERSION
+        ),
+        "HOST_ABI_VERSION",
+    );
+    assert_file_contains(
+        "native/metal/LQSBMetal.m",
+        &format!(
+            "#define LQSB_KERNEL_ABI_VERSION {}u",
+            lygos_qsb::gpu::TABLE_VERSION
+        ),
+        "TABLE_VERSION",
+    );
 
     cc::Build::new()
         .file("native/metal/LQSBMetal.m")
@@ -51,7 +80,6 @@ fn build_vulkan(target_os: &str) {
     println!("cargo:rerun-if-changed=native/vulkan/Vulkan.cpp");
     println!("cargo:rerun-if-changed=native/vulkan/Vulkan.h");
     println!("cargo:rerun-if-changed=native/metal/lqsb_gpu.h");
-    println!("cargo:rerun-if-changed=../lygos-qsb/vulkan/search.comp");
     println!("cargo:rerun-if-env-changed=GLSLC");
     println!("cargo:rerun-if-env-changed=VULKAN_SDK");
     println!("cargo:rerun-if-env-changed=VULKAN_INCLUDE_DIR");
@@ -61,17 +89,44 @@ fn build_vulkan(target_os: &str) {
         None => fail("OUT_DIR environment variable is not set"),
     };
 
-    let shader_src = Path::new("../lygos-qsb/vulkan/search.comp");
-    if !shader_src.is_file() {
+    assert_file_contains(
+        "native/metal/lqsb_gpu.h",
+        &format!(
+            "#define LQSB_HOST_ABI_VERSION {}u",
+            lygos_qsb::gpu::ffi::HOST_ABI_VERSION
+        ),
+        "HOST_ABI_VERSION",
+    );
+    assert_file_contains(
+        "native/vulkan/Vulkan.cpp",
+        &format!(
+            "constexpr uint32_t version = {};",
+            lygos_qsb::gpu::TABLE_VERSION
+        ),
+        "TABLE_VERSION",
+    );
+
+    let expected_ver = format!(
+        "const uint TABLE_VERSION = {}u;",
+        lygos_qsb::gpu::TABLE_VERSION
+    );
+    if !lygos_qsb::gpu::VULKAN_SOURCE.contains(&expected_ver) {
         fail(&format!(
-            "Vulkan compute shader not found at {}",
+            "lygos_qsb::gpu::VULKAN_SOURCE does not declare `{expected_ver}`"
+        ));
+    }
+
+    let shader_src = out_dir.join("search.comp");
+    if let Err(err) = fs::write(&shader_src, lygos_qsb::gpu::VULKAN_SOURCE) {
+        fail(&format!(
+            "failed to write Vulkan compute shader to {}: {err}",
             shader_src.display()
         ));
     }
 
     let glslc = locate_glslc();
     let search_inc = out_dir.join("search.inc");
-    compile_shader(&glslc, shader_src, &search_inc);
+    compile_shader(&glslc, &shader_src, &search_inc);
 
     let header_root = locate_vulkan_include_dir();
     let staged_vk_include = stage_vulkan_headers(&header_root, &out_dir);
