@@ -6,6 +6,7 @@ mod common;
 
 use std::fs;
 use std::io::Write;
+#[cfg(feature = "test-lengths")]
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -44,125 +45,194 @@ use common::{assert_bitcoin_core_consensus_valid, mainnet_p2wpkh, regtest_p2wpkh
 
 #[test]
 fn derivation_matches_pqsb_v1_vectors_and_lean_certs() {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    const SEED_0: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\
+                          202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f";
+    const SLIP21_0: &str = "20c743ece47b25200c863e6788d455818c34ec411ada88e37b6729125de4d8a8";
+    const SEED_1: &str = "731f5d00a0e8e94c57be42b700b5114308b9d71463fd4550a2dd20b58fcac102\
+                          f4dfa2d2448347c0a29ea0ef8ab42b2b4c8da573357e52cf7f7cc71985fa5eb5";
+    const SLIP21_1: &str = "d0634309cebb4cffe30614d27f648b4c4cc611c45e6a31d1867a5713848510e2";
+    const SEED_2: &str = "3a44ccbfc66176e3a9454b86cb4f818c327ee2f0c2316ecc0afdfa58822c1088";
+    const SLIP21_2: &str = "1812f97def87c7a510e460b64d1964321c614fe612d40a344bfb16589ecacd3f";
 
-    // Verify all production cases in frozen `pqsb-v1/vectors.json` (`legacy-124` and `pins-80`).
-    let pqsb_v1_raw =
-        fs::read_to_string(manifest_dir.join("../lygos-qsb/tests/vectors/pqsb-v1/vectors.json"))
-            .expect("read pqsb-v1 vectors.json");
-    let pqsb_v1: Value = serde_json::from_str(&pqsb_v1_raw).expect("parse pqsb-v1 vectors.json");
-    assert_eq!(pqsb_v1["derivation_version"], 1);
+    struct FrozenCase {
+        kind: LockKind,
+        network: Network,
+        index: u32,
+        seed_hex: &'static str,
+        want_slip21: &'static str,
+        want_label: &'static str,
+        want_spk: Option<&'static str>,
+        want_script_bytes: usize,
+        want_hash: &'static str,
+        want_lean: bool,
+    }
 
-    let mut checked_pqsb_v1 = 0usize;
-    for case in pqsb_v1["derivation"].as_array().expect("derivation array") {
-        let layout_id = case["layout"].as_str().expect("layout id");
-        let Ok(kind) = LockKind::from_id(layout_id) else {
-            continue; // skip test-length fixture entries
-        };
-        let network =
-            Network::from_label(case["network"].as_str().expect("network")).expect("valid network");
-        let index = u32::try_from(case["index"].as_u64().expect("index")).expect("u32 index");
-        let seed_bytes = hex::decode(case["seed"].as_str().expect("seed hex")).expect("decode");
+    // Pinned frozen derivation vectors across all 8 production lock kinds (matching `LygosLabs/lygos-qsb` v0.3.1).
+    let frozen_cases: &[FrozenCase] = &[
+        FrozenCase {
+            kind: LockKind::Legacy124,
+            network: Network::Mainnet,
+            index: 0,
+            seed_hex: SEED_0,
+            want_slip21: SLIP21_0,
+            want_label: "pqsb/mainnet/legacy/124/v1/vault/0",
+            want_spk: None,
+            want_script_bytes: 9_987,
+            want_hash: "90e5ee39479039b4f074f4851769796194acca74adb34de6ee4ebcd6ba5373b8",
+            want_lean: false,
+        },
+        FrozenCase {
+            kind: LockKind::Pins80,
+            network: Network::Testnet4,
+            index: 1,
+            seed_hex: SEED_0,
+            want_slip21: SLIP21_0,
+            want_label: "pqsb/testnet4/pins/80/v1/vault/1",
+            want_spk: Some("0020c5be49329626c0e6d1fb7acdeb8f9683c607dcadcc4acfbb98111bdab0f4227e"),
+            want_script_bytes: 1_985,
+            want_hash: "6c118cd005bf2bbf9f2df5b9d2dc860b4cd437522c6ffc5fca661b00a6d2212c",
+            want_lean: true,
+        },
+        FrozenCase {
+            kind: LockKind::Pins80,
+            network: Network::Signet,
+            index: 7,
+            seed_hex: SEED_1,
+            want_slip21: SLIP21_1,
+            want_label: "pqsb/signet/pins/80/v1/vault/7",
+            want_spk: Some("0020c6be6f0de01aac9dfc60c3de967de24bc336158ccdf28db9df533d82fc7859df"),
+            want_script_bytes: 1_985,
+            want_hash: "f909745c96fb211956ec94f11145c188a645b66af7506eb55cda79bde45633c7",
+            want_lean: true,
+        },
+        FrozenCase {
+            kind: LockKind::Legacy124,
+            network: Network::Regtest,
+            index: 2_147_483_647,
+            seed_hex: SEED_2,
+            want_slip21: SLIP21_2,
+            want_label: "pqsb/regtest/legacy/124/v1/vault/2147483647",
+            want_spk: None,
+            want_script_bytes: 9_987,
+            want_hash: "2d4b662fe0593f34c57b4ca6a3eae54536c5dbdd1c21b9f2c9962e700dd07507",
+            want_lean: false,
+        },
+        FrozenCase {
+            kind: LockKind::Tags80,
+            network: Network::Mainnet,
+            index: 0,
+            seed_hex: SEED_0,
+            want_slip21: SLIP21_0,
+            want_label: "pqsb/mainnet/tags/80/v1/vault/0",
+            want_spk: Some("00205b27fcdf0ede44d7cdfd1070199265e11b874a0272781a44f88713e1aa6d9257"),
+            want_script_bytes: 2_686,
+            want_hash: "b8568d0c3590ba29661405c7e247342a9b3aa5cd5674760c0cb7db9c335635d0",
+            want_lean: true,
+        },
+        FrozenCase {
+            kind: LockKind::Tags80,
+            network: Network::Testnet4,
+            index: 3,
+            seed_hex: SEED_1,
+            want_slip21: SLIP21_1,
+            want_label: "pqsb/testnet4/tags/80/v1/vault/3",
+            want_spk: Some("00201ee84780984368b905068e999b0308bfdad12aada0b5b5f0e246be28aa69d9af"),
+            want_script_bytes: 2_686,
+            want_hash: "f0d9dd92f4c36444f7383d394e73f3de36279cdf4cf365ba2ded91157cdbe750",
+            want_lean: true,
+        },
+        FrozenCase {
+            kind: LockKind::Mpins80Dev,
+            network: Network::Mainnet,
+            index: 1,
+            seed_hex: SEED_0,
+            want_slip21: SLIP21_0,
+            want_label: "pqsb/mainnet/mpins-dev/80/v1/vault/1",
+            want_spk: Some("002035ebd0eb5fce1d7c0750b5af0942053dfdaebc22cc2acea7ad2531e91c837c85"),
+            want_script_bytes: 2_526,
+            want_hash: "1499babb484359bf476ee28b85a9ffcf15ab4ccb1b25cd8487ce43b404ed5ee4",
+            want_lean: false,
+        },
+        FrozenCase {
+            kind: LockKind::Tags80V2,
+            network: Network::Mainnet,
+            index: 0,
+            seed_hex: SEED_0,
+            want_slip21: SLIP21_0,
+            want_label: "pqsb/mainnet/tags-v2/80/v1/vault/0",
+            want_spk: Some("00205cedc44e9e3db1b5464081b92877196d44fbd052756cc82226df97bc5ad38d17"),
+            want_script_bytes: 3_592,
+            want_hash: "8c064d15476a56b18436e6969d366d54049ac2cf9be08ed44996f46589542cb8",
+            want_lean: true,
+        },
+        FrozenCase {
+            kind: LockKind::Tags87,
+            network: Network::Mainnet,
+            index: 0,
+            seed_hex: SEED_0,
+            want_slip21: SLIP21_0,
+            want_label: "pqsb/mainnet/tags-87/87/v1/vault/0",
+            want_spk: Some("002011f29e7686d6d5e4d3d1278b789740a0892536628198245426f591bdd0ba6a6c"),
+            want_script_bytes: 2_103,
+            want_hash: "98d750b63ec7c2b24e2f3683f5ab4f38a8010553914d68f20203dcb9a62df239",
+            want_lean: true,
+        },
+        FrozenCase {
+            kind: LockKind::Tags79H256Turbo,
+            network: Network::Mainnet,
+            index: 0,
+            seed_hex: SEED_0,
+            want_slip21: SLIP21_0,
+            want_label: "pqsb/mainnet/tags-79-h256-turbo/79/v1/vault/0",
+            want_spk: Some("00200abd4c6e42d010949023b9ee4c44c9906a9b76b6c300f8c5d57efdb1e2335947"),
+            want_script_bytes: 3_111,
+            want_hash: "bc0900d6c461c86ad918bf05e82ae24945b312862b130e21c2a43c1f3bf40b55",
+            want_lean: true,
+        },
+        FrozenCase {
+            kind: LockKind::Tags87H256,
+            network: Network::Mainnet,
+            index: 0,
+            seed_hex: SEED_0,
+            want_slip21: SLIP21_0,
+            want_label: "pqsb/mainnet/tags-87-h256/87/v1/vault/0",
+            want_spk: Some("0020182547c65ac68dfe033f040effdda84127b139b011f271eefa0d9bdebdb1bdeb"),
+            want_script_bytes: 3_111,
+            want_hash: "ea5a3b87ad2d21444bc3f3c29ca3224d09290cea7bdb252fe2a133589bbecc14",
+            want_lean: true,
+        },
+    ];
 
+    for c in frozen_cases {
+        let seed_bytes = hex::decode(c.seed_hex).expect("decode seed hex");
         let slip21_key = if let Ok(seed_64) = <[u8; 64]>::try_from(seed_bytes.as_slice()) {
             *SeedMaterial::from_raw_seed(&seed_64).slip21_key()
         } else {
             *lygos_qsb::derive::slip21_key(&seed_bytes)
         };
-        assert_eq!(
-            hex::encode(slip21_key),
-            case["slip21_key"].as_str().expect("slip21_key")
-        );
+        assert_eq!(hex::encode(slip21_key), c.want_slip21, "{}", c.want_label);
 
-        let info = derive_vault_info(&slip21_key, network, kind, index).expect("derive_vault_info");
-        assert_eq!(info.label, case["label"].as_str().expect("label"));
+        let info =
+            derive_vault_info(&slip21_key, c.network, c.kind, c.index).expect("derive_vault_info");
+        assert_eq!(info.label, c.want_label);
+        if let Some(spk_hex) = c.want_spk {
+            assert_eq!(info.script_pubkey_hex, spk_hex, "{}", c.want_label);
+            assert!(info.address.is_some(), "{}", c.want_label);
+        } else {
+            assert_eq!(info.script_pubkey_hex.len(), c.want_script_bytes * 2);
+            assert!(info.address.is_none(), "{}", c.want_label);
+        }
+        assert_eq!(info.script_bytes, c.want_script_bytes, "{}", c.want_label);
+        assert_eq!(info.script_hash, c.want_hash, "{}", c.want_label);
         assert_eq!(
-            info.script_pubkey_hex,
-            case["script_pubkey"].as_str().expect("script_pubkey")
+            info.lean_cert_verified, c.want_lean,
+            "Lean cert flag mismatch for {}",
+            c.kind
         );
-        assert_eq!(
-            info.script_hash,
-            case["script_hash"].as_str().expect("script_hash")
-        );
-        assert_eq!(
-            info.lean_cert_verified,
-            matches!(kind, LockKind::Tags80 | LockKind::Pins80),
-            "Lean cert flag mismatch for {kind}"
-        );
-        checked_pqsb_v1 += 1;
     }
-    assert_eq!(checked_pqsb_v1, 4, "all 4 production pqsb-v1 cases checked");
-
-    // Verify frozen `tags113/vectors.json` production `tags-80` vectors + Lean certificate.
-    let tags_raw =
-        fs::read_to_string(manifest_dir.join("../lygos-qsb/tests/vectors/tags113/vectors.json"))
-            .expect("read tags113 vectors.json");
-    let tags_vec: Value = serde_json::from_str(&tags_raw).expect("parse tags113 vectors.json");
-
-    let mut checked_tags = 0usize;
-    for case in tags_vec["derivation"]
-        .as_array()
-        .expect("tags derivation array")
-    {
-        let layout_id = case["layout"].as_str().expect("layout id");
-        let Ok(kind) = LockKind::from_id(layout_id) else {
-            continue;
-        };
-        let network =
-            Network::from_label(case["network"].as_str().expect("network")).expect("valid network");
-        let index = u32::try_from(case["index"].as_u64().expect("index")).expect("u32 index");
-        let seed_bytes = hex::decode(case["seed"].as_str().expect("seed hex")).expect("decode");
-        let seed_64: [u8; 64] = seed_bytes.try_into().expect("64-byte tags seed");
-        let seed = SeedMaterial::from_raw_seed(&seed_64);
-        assert_eq!(
-            hex::encode(seed.slip21_key()),
-            case["slip21_key"].as_str().expect("slip21_key")
-        );
-
-        let info = derive_vault_info(seed.slip21_key(), network, kind, index)
-            .expect("derive tags-80 vector");
-        assert_eq!(info.label, case["label"].as_str().expect("label"));
-        assert_eq!(
-            info.script_pubkey_hex,
-            case["script_pubkey"].as_str().expect("script_pubkey")
-        );
-        assert_eq!(
-            info.script_hash,
-            case["script_hash"].as_str().expect("script_hash")
-        );
-        assert!(info.lean_cert_verified, "tags-80 must verify Lean cert");
-        assert_eq!(info.script_bytes, 2_686);
-        assert!(info.address.is_some());
-        checked_tags += 1;
-    }
-    assert_eq!(checked_tags, 2, "all 2 production tags-80 cases checked");
-
-    // Verify pinned `mpins-80-dev` production lock vector (seed from pqsb-v1 case 1).
-    let seed0_hex = pqsb_v1["derivation"][1]["seed"].as_str().expect("seed 0");
-    let seed0_64: [u8; 64] = hex::decode(seed0_hex)
-        .expect("decode seed 0")
-        .try_into()
-        .expect("64-byte seed");
-    let mpins_info = derive_vault_info(
-        SeedMaterial::from_raw_seed(&seed0_64).slip21_key(),
-        Network::Mainnet,
-        LockKind::Mpins80Dev,
-        1,
-    )
-    .expect("derive mpins-80-dev pinned vector");
-    assert_eq!(mpins_info.label, "pqsb/mainnet/mpins-dev/80/v1/vault/1");
-    assert_eq!(
-        mpins_info.script_pubkey_hex,
-        "002035ebd0eb5fce1d7c0750b5af0942053dfdaebc22cc2acea7ad2531e91c837c85"
-    );
-    assert_eq!(
-        mpins_info.script_hash,
-        "1499babb484359bf476ee28b85a9ffcf15ab4ccb1b25cd8487ce43b404ed5ee4"
-    );
-    assert!(!mpins_info.lean_cert_verified);
 
     // Verify BIP-39 standard test mnemonic (`abandon` x 11 `about`) against docs/derivation-v1.md §6a
-    // and check passphrase isolation + Lean cert verification across all 4 lock kinds.
+    // and check passphrase isolation + Lean cert verification across all 8 lock kinds.
     let abandon_empty = SeedMaterial::from_mnemonic(ABANDON_MNEMONIC, "").expect("abandon seed");
     assert_eq!(abandon_empty.word_count(), 12);
     assert!(!abandon_empty.has_passphrase());
@@ -187,6 +257,10 @@ fn derivation_matches_pqsb_v1_vectors_and_lean_certs() {
     assert_ne!(abandon_empty.slip21_key(), abandon_trezor.slip21_key());
 
     for (kind, expect_lean, expect_addr, expect_script_bytes) in [
+        (LockKind::Tags79H256Turbo, true, true, 3_111usize),
+        (LockKind::Tags87H256, true, true, 3_111usize),
+        (LockKind::Tags80V2, true, true, 3_592usize),
+        (LockKind::Tags87, true, true, 2_103usize),
         (LockKind::Tags80, true, true, 2_686usize),
         (LockKind::Pins80, true, true, 1_985usize),
         (LockKind::Mpins80Dev, false, true, 2_526usize),
@@ -386,7 +460,7 @@ fn esplora_multi_kind_scan_detects_all_kinds_burned_dust_and_multi_utxo() {
 }
 
 // ---------------------------------------------------------------------------
-// 3. Full E2E Spend + Bitcoin Core 26.0 Consensus Verification Across All 4 Kinds
+// 3. Full E2E Spend + Bitcoin Core 26.0 Consensus Verification (Legacy & v1 SegWit Kinds)
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "test-lengths")]
@@ -1037,7 +1111,10 @@ fn end_to_end_spend_and_bitcoinconsensus_verification_all_kinds() {
         .expect("kind bound")
         .max(match &legacy_lock {
             VaultLock::Legacy(l) => l.public().spend_size(&[dest_spk.as_bytes()]),
-            VaultLock::Pins(_) => unreachable!(),
+            VaultLock::Pins(_)
+            | VaultLock::TagsV2(_)
+            | VaultLock::Tags87(_)
+            | VaultLock::TagsH256(_) => unreachable!(),
         });
     assert_eq!(legacy_spend_out.fee_sats, expected_bound * 8);
 
@@ -1392,7 +1469,7 @@ fn cli_airgap_export_watch_scan_watch_offline_utxo_and_derive() {
     let export_summary: Value =
         serde_json::from_slice(&export_out.stdout).expect("parse export-watch JSON");
     assert_eq!(export_summary["network"], "regtest");
-    assert_eq!(export_summary["entries"], 12);
+    assert_eq!(export_summary["entries"], 24);
 
     // Inspect raw watch.json for zero secrets and exact SHA-256(scriptPubKey) script_hash parity.
     let raw_watch = fs::read_to_string(&watch_path).expect("read watch.json");
@@ -1413,7 +1490,7 @@ fn cli_airgap_export_watch_scan_watch_offline_utxo_and_derive() {
     let bundle = WatchBundle::read_from(&watch_path).expect("parse WatchBundle");
     assert_eq!(bundle.version, 1);
     assert_eq!(bundle.network, "regtest");
-    assert_eq!(bundle.entries.len(), 12);
+    assert_eq!(bundle.entries.len(), 24);
     for entry in &bundle.entries {
         let spk = hex::decode(&entry.script_pubkey_hex).expect("valid spk hex");
         let computed = hex::encode(sha256::Hash::hash(&spk).to_byte_array());
@@ -1466,7 +1543,7 @@ fn cli_airgap_export_watch_scan_watch_offline_utxo_and_derive() {
     let scan_watch_json: Value =
         serde_json::from_slice(&scan_watch_out.stdout).expect("parse scan-watch JSON");
     assert_eq!(scan_watch_json["backend"], "esplora");
-    assert_eq!(scan_watch_json["vaults_checked"], 12);
+    assert_eq!(scan_watch_json["vaults_checked"], 24);
     let discovered = scan_watch_json["vaults"].as_array().expect("vaults array");
     assert_eq!(discovered.len(), 2);
     assert!(discovered.iter().any(|v| {
@@ -3033,9 +3110,14 @@ fn cli_doctor_offline_live_esplora_and_network_mismatch() {
 
     let lean_check = find_check(&offline_json, "lean_certificates");
     assert_eq!(lean_check["status"], "pass");
-    assert!(lean_check["detail"]
-        .as_str()
-        .is_some_and(|d| d.contains("tags-80") && d.contains("pins-80")));
+    assert!(lean_check["detail"].as_str().is_some_and(|d| {
+        d.contains("tags-79-h256-turbo")
+            && d.contains("tags-87-h256")
+            && d.contains("tags-80-v2")
+            && d.contains("tags-87")
+            && d.contains("tags-80")
+            && d.contains("pins-80")
+    }));
 
     let offline_chain = find_check(&offline_json, "chain_backend");
     assert_eq!(offline_chain["status"], "pass");
@@ -3613,7 +3695,7 @@ fn cli_airgap_one_pass_scan_watch_export_utxos_and_derive_qr() {
         serde_json::from_slice(&export_out.stdout).expect("parse export-watch JSON");
     let actual_watch_sha = sha256_hex(&fs::read(&watch_path).expect("read watch.json bytes"));
     assert_eq!(export_json["sha256"], actual_watch_sha);
-    assert_eq!(export_json["entries"], 8);
+    assert_eq!(export_json["entries"], 16);
 
     // Also export an empty-chain watch bundle (higher indices with zero UTXOs).
     let export_empty_out = run_cli(
@@ -3698,7 +3780,7 @@ fn cli_airgap_one_pass_scan_watch_export_utxos_and_derive_qr() {
     assert!(plain_sw.status.success());
     let plain_json: Value = serde_json::from_slice(&plain_sw.stdout).expect("plain scan-watch");
     assert_eq!(plain_json["backend"], "esplora");
-    assert_eq!(plain_json["vaults_checked"], 8);
+    assert_eq!(plain_json["vaults_checked"], 16);
     assert_eq!(plain_json["vaults"].as_array().expect("vaults").len(), 4);
     assert!(plain_json.get("exported_count").is_none());
 
@@ -4597,4 +4679,239 @@ fn cli_broadcast_file_reports_partial_broadcast_progress_on_failure() {
         stderr.contains("Do NOT re-grind"),
         "partial broadcast error must warn against re-grinding, got:\n{stderr}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 9. New Lock Kinds (`tags-79-h256-turbo`, `tags-87-h256`, `tags-80-v2`, `tags-87`)
+//    Full Spend, EpochWidth, CLI Derive, and Bitcoin Core 26.0 Consensus E2E
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "test-lengths")]
+#[test]
+fn end_to_end_spend_and_consensus_verification_new_lock_kinds() {
+    use lygos_qsb::spend::SpendMode;
+    use pqsb_recover::spend::{derive_test_lock, spend_test_lock, verify_signed_test_lock_tx};
+
+    let tmp = TempDir::new("spend-new-kinds");
+    let ledger_path = tmp.child("private-ledger/state.json");
+    let mut ledger = LocalLedger::open(ledger_path).expect("open ledger");
+
+    let seed = SeedMaterial::from_mnemonic(ABANDON_MNEMONIC, "").expect("seed");
+    let network = Network::Regtest;
+    let esplora = MockEsploraServer::start(GENESIS_REGTEST);
+    esplora.set_fee_estimates(serde_json::json!({"1": 4.0, "3": 2.0, "6": 1.0}));
+    let backend = EsploraBackend::new(&esplora.url(), Duration::from_secs(5)).expect("backend");
+
+    let (dest_addr, _dest_spk) = regtest_p2wpkh(0x33);
+    let control = Control::new();
+
+    for (kind, mode, index) in [
+        (LockKind::Tags79H256Turbo, SpendMode::Fresh, 0u32),
+        (LockKind::Tags79H256Turbo, SpendMode::TwoLevel, 1u32),
+        (LockKind::Tags87H256, SpendMode::Fresh, 0u32),
+        (LockKind::Tags87H256, SpendMode::TwoLevel, 1u32),
+        (LockKind::Tags80V2, SpendMode::Fresh, 0u32),
+        (LockKind::Tags80V2, SpendMode::TwoLevel, 1u32),
+        (LockKind::Tags87, SpendMode::Fresh, 0u32),
+        (LockKind::Tags87, SpendMode::TwoLevel, 1u32),
+    ] {
+        let lock = derive_test_lock(seed.slip21_key(), network, kind, index)
+            .unwrap_or_else(|e| panic!("derive_test_lock({kind}, {index}): {e}"));
+        let spk = lock.script_pubkey();
+        let hash = lock.script_hash();
+        let (ftx, vout) = esplora.seed_vault(&spk, &hash, &[(250_000, 0)], 0)[0].clone();
+
+        let req = base_spend_request(
+            kind,
+            index,
+            dest_addr.clone(),
+            None,
+            None,
+            Some(12_000),
+            mode,
+        );
+        let res = spend_test_lock(&lock, &req, Some(&backend), None, &mut ledger, &control)
+            .unwrap_or_else(|e| panic!("spend_test_lock({kind}, {mode}): {e}"));
+        assert!(res.broadcast, "{kind} {mode}");
+        assert_eq!(res.spend_mode, mode.id(), "{kind} {mode}");
+        assert_eq!(res.output_sats, 238_000, "{kind} {mode}");
+        assert_eq!(res.fee_sats, 12_000, "{kind} {mode}");
+
+        let signed_tx: Transaction =
+            deserialize(&hex::decode(&res.raw_tx_hex).expect("hex")).expect("tx");
+        assert_eq!(signed_tx.compute_txid(), res.txid, "{kind} {mode}");
+        let verified =
+            verify_signed_test_lock_tx(&lock, network, kind, index, &ftx, vout, &signed_tx)
+                .unwrap_or_else(|e| panic!("verify_signed_test_lock_tx({kind}, {mode}): {e}"));
+        assert!(verified.verified, "{kind} {mode}");
+        assert_eq!(verified.fee_sats, 12_000, "{kind} {mode}");
+        assert_bitcoin_core_consensus_valid(&spk, 250_000, &signed_tx);
+
+        // One-time burn protection refuses any repeat spend on the same vault.
+        let repeat = spend_test_lock(&lock, &req, Some(&backend), None, &mut ledger, &control);
+        assert!(
+            matches!(repeat, Err(RecoverError::VaultBurned(_))),
+            "expected VaultBurned on repeat spend for {kind} {mode}, got {repeat:?}"
+        );
+    }
+}
+
+#[test]
+fn cli_derive_and_scan_all_new_lock_kinds() {
+    let seed = SeedMaterial::from_mnemonic(ABANDON_MNEMONIC, "").expect("seed");
+    let network = Network::Regtest;
+    let esplora = MockEsploraServer::start(GENESIS_REGTEST);
+    let stdin_seed = format!("{ABANDON_MNEMONIC}\n");
+
+    let new_kinds = [
+        (LockKind::Tags79H256Turbo, 3_111usize),
+        (LockKind::Tags87H256, 3_111usize),
+        (LockKind::Tags80V2, 3_592usize),
+        (LockKind::Tags87, 2_103usize),
+    ];
+
+    for (kind, expected_bytes) in new_kinds {
+        let out = run_cli(
+            &[
+                "--seed-stdin",
+                "--no-passphrase",
+                "--network",
+                "regtest",
+                "--json",
+                "--no-state",
+                "derive",
+                "--kind",
+                kind.id(),
+                "--index",
+                "0",
+            ],
+            Some(&stdin_seed),
+            &[],
+        );
+        assert!(
+            out.status.success(),
+            "derive {kind} failed: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let derived: DerivedVaultInfo =
+            serde_json::from_slice(&out.stdout).expect("parse DerivedVaultInfo");
+        assert_eq!(derived.kind, kind);
+        assert_eq!(derived.script_bytes, expected_bytes);
+        assert!(derived.lean_cert_verified, "{kind} must verify Lean cert");
+        assert!(derived.address.is_some());
+
+        let spk = hex::decode(&derived.script_pubkey_hex).expect("spk hex");
+        esplora.seed_vault(&spk, &derived.script_hash, &[(180_000, 0)], 0);
+    }
+
+    let backend = EsploraBackend::new(&esplora.url(), Duration::from_secs(5)).expect("backend");
+    let ledger = LocalLedger::ephemeral();
+    let opts = ScanOptions {
+        kinds: LockKind::ALL.to_vec(),
+        start_index: 0,
+        gap_limit: 2,
+        include_unused: false,
+    };
+    let report = scan_vaults(
+        seed.slip21_key(),
+        network,
+        &backend,
+        &ledger,
+        &opts,
+        &Control::new(),
+    )
+    .expect("scan all 8 kinds");
+    assert_eq!(report.vaults.len(), 4);
+    for (kind, _) in new_kinds {
+        assert!(
+            report
+                .vaults
+                .iter()
+                .any(|v| v.kind == kind && v.index == 0 && v.status == VaultStatus::Funded),
+            "expected {kind} #0 to be discovered by multi-kind scan"
+        );
+    }
+}
+
+#[test]
+fn production_tags_79_h256_turbo_two_level_spend_and_consensus() {
+    use lygos_qsb::spend::SpendMode;
+    use pqsb_recover::spend::{spend_vault, verify_signed_tx, SpendRequest};
+
+    let tmp = TempDir::new("prod-turbo-79");
+    let ledger_path = tmp.child("state.json");
+    let mut ledger = LocalLedger::open(ledger_path).expect("open ledger");
+    let seed = SeedMaterial::from_mnemonic(ABANDON_MNEMONIC, "").expect("seed");
+    let network = Network::Regtest;
+    let esplora = MockEsploraServer::start(GENESIS_REGTEST);
+    let backend = EsploraBackend::new(&esplora.url(), Duration::from_secs(5)).expect("backend");
+
+    let info = derive_vault_info(seed.slip21_key(), network, LockKind::Tags79H256Turbo, 0)
+        .expect("derive production tags-79-h256-turbo");
+    assert!(info.lean_cert_verified);
+    assert_eq!(info.script_bytes, 3_111);
+
+    let spk = hex::decode(&info.script_pubkey_hex).expect("spk hex");
+    let (ftx, vout) = esplora.seed_vault(&spk, &info.script_hash, &[(300_000, 0)], 0)[0].clone();
+    let (dest_addr, _) = common::regtest_p2wpkh(0x79);
+
+    let req = SpendRequest {
+        network,
+        kind: LockKind::Tags79H256Turbo,
+        index: 0,
+        destination: dest_addr,
+        change_address: None,
+        send_sats: None,
+        fee_rate_sat_vb: None,
+        fee_sats: Some(15_000),
+        target_blocks: 3,
+        mode: SpendMode::TwoLevel,
+        vout_filter: None,
+        threads: 0,
+        no_gpu: false,
+        dry_run: false,
+        allow_burned_override: false,
+        allow_multi_utxo_override: false,
+        allow_unknown_history_override: false,
+        allow_high_fee_override: false,
+        offline_utxo: None,
+        save_offline_utxo_to: None,
+    };
+
+    let res = spend_vault(
+        seed.slip21_key(),
+        &req,
+        Some(&backend),
+        None,
+        &mut ledger,
+        &Control::new(),
+    )
+    .expect("spend real production tags-79-h256-turbo in two-level mode");
+    assert!(res.broadcast);
+    assert_eq!(res.spend_mode, "two-level");
+    assert_eq!(res.output_sats, 285_000);
+    assert_eq!(res.fee_sats, 15_000);
+
+    let signed_tx: Transaction =
+        deserialize(&hex::decode(&res.raw_tx_hex).expect("hex")).expect("decode signed tx");
+    let verified = verify_signed_tx(
+        seed.slip21_key(),
+        network,
+        LockKind::Tags79H256Turbo,
+        0,
+        &ftx,
+        vout,
+        &signed_tx,
+    )
+    .expect("verify production tags-79-h256-turbo spend");
+    assert!(verified.verified);
+    bitcoinconsensus::verify_with_flags(
+        &spk,
+        300_000,
+        &bitcoin::consensus::serialize(&signed_tx),
+        None,
+        0,
+        bitcoinconsensus::VERIFY_ALL_PRE_TAPROOT,
+    )
+    .expect("Bitcoin Core 26.0 consensus must accept real production tags-79-h256-turbo spend");
 }

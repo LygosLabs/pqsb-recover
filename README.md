@@ -18,7 +18,7 @@ Independent, zero-Lygos-server self-custody recovery CLI for **Lygos Quantum Vau
 - [Air-Gapped Recovery](#air-gapped-recovery)
 - [One-Time Spend Safety Rules](#one-time-spend-safety-rules)
 - [Troubleshooting & Diagnostics](#troubleshooting--diagnostics)
-- [Verifying Derivation Independently](#verifying-derivation-independently)
+- [Verifying Derivation & Formal Proofs Independently](#verifying-derivation--formal-proofs-independently)
 - [Security](#security)
 - [License](#license)
 - [Acknowledgments](#acknowledgments)
@@ -64,7 +64,7 @@ pqsb-recover recover --gap-limit 40 --threads 8
 The wizard guides you safely end-to-end:
 
 1. **One-time seed entry & fingerprint check:** Prompts once (hidden TTY input, with up to 3 retry attempts that never echo mistyped words) for your 12/15/18/21/24-word BIP-39 mnemonic and optional BIP-39 passphrase, then prints your standard 8-hex-character **BIP-32 master fingerprint** (matching Coldcard, Sparrow, SeedSigner, Ledger, and Bitcoin Core) so you can catch seed or passphrase typos immediately.
-2. **Automatic multi-kind discovery:** Scans all four vault kinds (`tags-80`, `pins-80`, `mpins-80-dev`, `legacy-124`) with live progress on `stderr`, and offers to scan deeper if no spendable vaults appear in the initial gap window.
+2. **Automatic multi-kind discovery:** Scans all eight vault kinds (`tags-79-h256-turbo`, `tags-87-h256`, `tags-80-v2`, `tags-87`, `tags-80`, `pins-80`, `mpins-80-dev`, `legacy-124`) with live progress on `stderr`, and offers to scan deeper if no spendable vaults appear in the initial gap window.
 3. **Vault, fee, and mode selection:** Lets you pick which funded vault(s) to recover, choose full sweep or partial send with change, pick live fee tiers (Fast ~1 block, Medium ~3 blocks, Economy ~6 blocks, or Custom sat/vB), and choose spend mode (`fresh` or `two-level`) or `--dry-run`.
 4. **Framed Transaction Review Card:** Displays a framed summary of network, vault, funding outpoint, exact BTC/sat amounts, fee rate, spend mode, broadcast target, and one-time burn warnings, requiring explicit default-no **`[y/N]`** confirmation before CPU grinding starts.
 5. **Live grinding progress & explorer links:** Displays real-time tries/sec progress (`Ctrl-C` stops gracefully and saves a resumable checkpoint to `~/.pqsb-recover/state.json`), verifies the spend through the local consensus/policy gate, records the burn atomically, broadcasts, and prints a public block explorer link (`mempool.space` for mainnet/testnet4, `mutinynet.com` for signet).
@@ -82,7 +82,7 @@ For automation, CI, custom pipelines, or air-gapped workflows, invoke subcommand
 
 #### 1. Discover funded vaults (`scan`)
 
-`scan` prompts interactively for your BIP-39 mnemonic (hidden TTY input — mnemonics are never accepted as CLI arguments), displays your **BIP-32 master fingerprint**, and automatically searches all four vault kinds (`tags-80`, `pins-80`, `mpins-80-dev`, and `legacy-124`) using BIP-44-style gap-limit scanning:
+`scan` prompts interactively for your BIP-39 mnemonic (hidden TTY input — mnemonics are never accepted as CLI arguments), displays your **BIP-32 master fingerprint**, and automatically searches all eight vault kinds (`tags-79-h256-turbo`, `tags-87-h256`, `tags-80-v2`, `tags-87`, `tags-80`, `pins-80`, `mpins-80-dev`, and `legacy-124`) using BIP-44-style gap-limit scanning:
 
 ```bash
 # Scan mainnet via default Esplora (mempool.space)
@@ -97,7 +97,7 @@ pqsb-recover scan --network mainnet \
   --rpc-cookie ~/.bitcoin/.cookie
 ```
 
-#### 2. Sweep a Standard vault (`tags-80` / `pins-80`)
+#### 2. Sweep a Standard SegWit vault (`tags-79-h256-turbo` / `tags-87-h256` / `tags-80-v2` / `tags-87` / `tags-80` / `pins-80`)
 
 Standard vaults use standard SegWit v0 P2WSH scripts and relay over the public Bitcoin network:
 
@@ -155,16 +155,20 @@ Every vault is deterministically derived from your BIP-39 seed via SLIP-21 (`"Ly
 
 | Kind ID | Tier | Script Type | Security & Layout | Broadcast Path |
 | --- | --- | --- | --- | --- |
-| `tags-80` | **Standard (current)** | SegWit v0 P2WSH | Tags over 3 groups, 113 commitments, 8 positions (~80-bit bound); Lean-certified script bytes | Any Bitcoin node / Esplora |
-| `pins-80` | **Standard (earlier)** | SegWit v0 P2WSH | 4 pins, 79 commitments, 9 positions (~80-bit bound); Lean-certified script bytes | Any Bitcoin node / Esplora |
-| `mpins-80-dev` | **Retired experimental** | SegWit v0 P2WSH | Multi-position pins, 105 commitments, 8 positions (unaudited, retired; recovery only) | Any Bitcoin node / Esplora |
-| `legacy-124` | **Enhanced** | Bare legacy script (~10 KB) | 4 components (150 commitments) + 206-entry hash list (~124-bit classical forgery bound) | Direct-to-miner (e.g. MARA Slipstream) |
+| `tags-79-h256-turbo` | **Zero-RIPEMD Turbo** | SegWit v0 P2WSH (`3,111 B`) | `OP_HASH256` 32-byte openings + `OP_SHA256` tags (`N = 84`, `H = 9`, zero RIPEMD-160, ~10.88M tries, `~124.8 b` Grover at rest, `2^-78.854` all-18-key / `2^-78.994` matched); Lean-certified | Any Bitcoin node / Esplora |
+| `tags-87-h256` | **Zero-RIPEMD Standard+** | SegWit v0 P2WSH (`3,111 B`) | `OP_HASH256` 32-byte openings + `OP_SHA256` tags (`N = 84`, `H = 9`, zero RIPEMD-160, `~124.8 b` Grover at rest, `2^-82.183` all-18-key / `2^-86.994` matched); Lean-certified | Any Bitcoin node / Esplora |
+| `tags-80-v2` | **Standard v2** | SegWit v0 P2WSH (`3,592 B`) | Dual-bank star-topology `N = 114, K = 41`, deferred `g = 4` (~41.5M tries, `2^-79.725` all-16-key / `2^-79.999` matched); Lean-certified | Any Bitcoin node / Esplora |
+| `tags-87` | **Standard+** | SegWit v0 P2WSH (`2,103 B`) | Single-bank star-topology `N = 84, H = 9`, deferred `g = 5` (`2^-82.183` all-18-key / `2^-86.994` matched); Lean-certified | Any Bitcoin node / Esplora |
+| `tags-80` | **Standard (v1)** | SegWit v0 P2WSH (`2,686 B`) | Tags over 3 groups, 113 commitments, 8 positions (~80-bit bound); Lean-certified | Any Bitcoin node / Esplora |
+| `pins-80` | **Standard (earlier)** | SegWit v0 P2WSH (`1,985 B`) | 4 pins, 79 commitments, 9 positions (~80-bit bound); Lean-certified | Any Bitcoin node / Esplora |
+| `mpins-80-dev` | **Retired experimental** | SegWit v0 P2WSH (`2,526 B`) | Multi-position pins, 105 commitments, 8 positions (unaudited, retired; recovery only) | Any Bitcoin node / Esplora |
+| `legacy-124` | **Enhanced** | Bare legacy script (`9,987 B`) | 4 components (150 commitments) + 206-entry hash list (~124-bit classical forgery bound) | Direct-to-miner (e.g. MARA Slipstream) |
 
 ### You do not need to remember which kind you used
 
-By default, `pqsb-recover scan` automatically derives and checks **all four vault kinds** (`tags-80`, `pins-80`, `mpins-80-dev`, and `legacy-124`) from your seed alone across consecutive indices until the gap limit is reached. Each discovered vault is reported with its exact `kind`, `index`, `address` (for P2WSH kinds), `script_hash`, balance, UTXOs, and one-time spend status (`funded`, `funded_multi_utxo`, `burned`, `burned_with_dust`, or `unused`).
+By default, `pqsb-recover scan` automatically derives and checks **all eight vault kinds** (`tags-79-h256-turbo`, `tags-87-h256`, `tags-80-v2`, `tags-87`, `tags-80`, `pins-80`, `mpins-80-dev`, and `legacy-124`) from your seed alone across consecutive indices until the gap limit is reached. Each discovered vault is reported with its exact `kind`, `index`, `address` (for P2WSH kinds), `script_hash`, balance, UTXOs, and one-time spend status (`funded`, `funded_multi_utxo`, `burned`, `burned_with_dust`, or `unused`).
 
-For `tags-80` and `pins-80`, `pqsb-recover` also rebuilds the witnessScript through `lygos-qsb`'s Lean-certified script builder (`lygos_qsb::proven`) and verifies byte-for-byte equality with the derived script and P2WSH `scriptPubKey`, failing closed on any discrepancy.
+For all six Lean-certified SegWit kinds (`tags-79-h256-turbo`, `tags-87-h256`, `tags-80-v2`, `tags-87`, `tags-80`, and `pins-80`), `pqsb-recover` rebuilds the witnessScript through [`LygosLabs/lygos-qsb`](https://github.com/LygosLabs/lygos-qsb)'s Lean-certified script builder (`lygos_qsb::proven`), enforces zero-RIPEMD on `tags-*-h256`, and verifies byte-for-byte equality with the derived script and P2WSH `scriptPubKey`, failing closed on any discrepancy.
 
 ---
 
@@ -172,7 +176,7 @@ For `tags-80` and `pins-80`, `pqsb-recover` also rebuilds the witnessScript thro
 
 Both Standard and Enhanced vaults are fully self-custodial — your BIP-39 seed alone derives the locking script and produces a consensus-valid Bitcoin spend transaction with zero Lygos server involvement. However, their Bitcoin mempool relay characteristics differ:
 
-- **Standard (`tags-80`, `pins-80`, `mpins-80-dev`)**: Standard SegWit v0 P2WSH outputs and witnesses that satisfy Bitcoin Core's standardness policy. Signed spends relay across the public P2P network and can be broadcast through any Bitcoin Core node (`sendrawtransaction`) or Esplora API (`mempool.space`, your own Esplora server, etc.).
+- **Standard SegWit (`tags-79-h256-turbo`, `tags-87-h256`, `tags-80-v2`, `tags-87`, `tags-80`, `pins-80`, `mpins-80-dev`)**: Standard SegWit v0 P2WSH outputs and witnesses that satisfy Bitcoin Core's standardness policy. Signed spends relay across the public P2P network and can be broadcast through any Bitcoin Core node (`sendrawtransaction`) or Esplora API (`mempool.space`, your own Esplora server, etc.).
 - **Enhanced (`legacy-124`)**: Locks funds in a ~10 KB bare legacy Bitcoin Script for a higher (~124-bit) classical forgery bound. Although every valid `legacy-124` spend is 100% valid under Bitcoin consensus rules, **Bitcoin Core's default mempool policy rejects bare scripts of this size as nonstandard**, so public P2P nodes will not relay it. To confirm a `legacy-124` spend, submit the signed raw transaction directly to a participating miner — either automatically with `--slipstream-url` and `--slipstream-api-key-env` (MARA Slipstream), or manually by generating the raw transaction hex with `spend --dry-run` and submitting it through a miner's direct submission portal.
 - **Legacy txid malleability note**: Once a `legacy-124` spend is broadcast, anyone can re-encode script numbers in its `scriptSig` without invalidating consensus, producing a different txid that spends the exact same funding outpoint. Always track `legacy-124` spends by the vault's funding outpoint (`txid:vout`), never by spend txid alone.
 
@@ -185,11 +189,11 @@ Both Standard and Enhanced vaults are fully self-custodial — your BIP-39 seed 
 | Command | Purpose |
 | --- | --- |
 | `recover` (alias: `wizard`) | Guided interactive recovery wizard (default when running `pqsb-recover` in an interactive terminal with no subcommand): one-time seed entry with BIP-32 fingerprint check, multi-kind scan, fee/vault picker, framed Transaction Review Card, live grinding progress, and broadcast. Pass `--offline-utxo <PATH> [--out signed.json] [--qr]` to run in guided air-gapped offline mode with zero network calls |
-| `scan` | Automatically discover vaults across all four kinds (`tags-80`, `pins-80`, `mpins-80-dev`, `legacy-124`) from your seed and check burn status |
+| `scan` | Automatically discover vaults across all eight kinds (`tags-79-h256-turbo`, `tags-87-h256`, `tags-80-v2`, `tags-87`, `tags-80`, `pins-80`, `mpins-80-dev`, `legacy-124`) from your seed and check burn status |
 | `spend` | Grind (defaults to `--mode fresh` across all kinds; pass `--mode two-level` for ~2× faster SegWit spends), confirm via Transaction Review Card on TTYs (or pass `--yes`), verify (consensus + policy gate), record in local burn ledger, and broadcast (or `--dry-run` / `--offline-utxo`). Pass `--out <PATH>` to save a SHA-256-verified `SignedSpendFile` JSON (or `.hex`/`.txt` raw hex) and `--qr` to render an animated BBQr (`B$2T`) terminal QR code scannable by Sparrow Wallet or Nunchuk |
 | `broadcast` | Seedless transaction broadcast: send one or more SHA-256-verified signed spends from `--file <PATH>` (`SignedSpendFile` JSON, routing SegWit via Esplora/RPC and `legacy-124` via Slipstream automatically), send raw hex (`--kind <kind> --raw-tx <HEX_OR_FILE>`), or rebroadcast a previously signed vault spend stored in `~/.pqsb-recover/state.json` (`--kind`, `--index`, `--script-hash`) without ever re-grinding (pass `--yes` to skip TTY confirmation) |
 | `status` (alias: `ledger`) | Inspect local burn ledger (`~/.pqsb-recover/state.json`), unbroadcast signed spends (with exact rebroadcast commands), paused `Ctrl-C` checkpoints, and file permissions without entering a seed phrase (redacts checkpoint search seeds and raw tx hex in both human and `--json` output) |
-| `doctor` | Run self-diagnostics verifying CPU SHA-256 hardware acceleration, Lean byte-certificates (`tags-80`, `pins-80`), local ledger permissions, and chain backend genesis/fees. Pass `--offline` on air-gapped machines to skip all network checks |
+| `doctor` | Run self-diagnostics verifying CPU SHA-256 hardware acceleration, TV7 GPU probe & parity check, Lean byte-certificates (`tags-79-h256-turbo`, `tags-87-h256`, `tags-80-v2`, `tags-87`, `tags-80`, `pins-80`), local ledger permissions, and chain backend genesis/fees. Pass `--offline` on air-gapped machines to skip all network checks |
 | `export-watch` | Export a public-only watch bundle (`WatchBundle` JSON, zero secrets, written atomically with SHA-256 checksum) on an air-gapped machine |
 | `scan-watch` | Scan a watch-only bundle on an online machine with no seed present; pass `--export-utxos <PATH>` for one-pass batch export of all spendable single-UTXO funding transactions + live fee snapshot (`1b`/`3b`/`6b`) into an `OfflineUtxoBundle` JSON |
 | `derive` | Derive and display public details (`Seed fingerprint`, `address`, `scriptPubKey`, `script_hash`, Lean verification status) for a specific `(network, kind, index)`; pass `--qr` to render a Unicode terminal QR code for the derived vault address |
@@ -200,11 +204,11 @@ Global flags such as `--network`, `--esplora`, `--rpc-url`, `--state-file`, `--n
 ### Hardware Acceleration (CPU + Metal / Vulkan GPU)
 
 - **CPU SHA-256 extensions (all platforms):** Automatically detects and uses `x86-64 SHA-NI` or `ARMv8 SHA-2` instructions at runtime, falling back to portable SHA-256 where unavailable.
-- **macOS Apple Metal GPU (`Combined` CPU + Metal work-stealing):** On macOS (`aarch64-apple-darwin` and `x86_64-apple-darwin`), `pqsb-recover` automatically compiles the embedded Metal compute kernel (`lygos-qsb`), probes ABI v5 compatibility, and runs `lygos-qsb`'s combined CPU + Metal work-stealing engine (~1.8–1.9× faster on Apple Silicon than CPU alone).
-- **Linux & Windows Vulkan 1.1 GPU (`Combined` CPU + Vulkan work-stealing):** Pre-built Linux and Windows release binaries — and source builds compiled with `cargo build --release --features vulkan` (requiring `glslc` and Vulkan headers such as `libvulkan-dev` / `vulkan-headers` on Linux or the LunarG Vulkan SDK on Windows) — accelerate spend grinding on **NVIDIA, AMD, and Intel** Vulkan 1.1+ GPUs:
-  - **Zero link-time Vulkan dependency:** `libvulkan.so.1` (Linux) and `vulkan-1.dll` (Windows) are loaded dynamically at runtime via `dlopen` / `LoadLibraryA`. On headless servers or driverless systems, `pqsb-recover` never fails to start and falls back cleanly to CPU-only signing.
+- **macOS Apple Metal GPU (`Combined` CPU + Metal work-stealing):** On macOS (`aarch64-apple-darwin` and `x86_64-apple-darwin`), `pqsb-recover` automatically compiles the embedded TV7 Metal compute kernel (`lygos-qsb`), probes ABI v7 compatibility (including star-topology specialization and `lqsb_gpu_check` 8-job GPU-vs-CPU parity verification across all lock kinds), and runs `lygos-qsb`'s combined CPU + Metal work-stealing engine.
+- **Linux & Windows Vulkan 1.1 GPU (`Combined` CPU + Vulkan work-stealing):** Pre-built Linux and Windows release binaries — and source builds compiled with `cargo build --release --features vulkan` (requiring `glslc` and Vulkan headers such as `libvulkan-dev` / `vulkan-headers` on Linux or the LunarG Vulkan SDK on Windows) — compile `lygos_qsb::gpu::VULKAN_SOURCE` directly at build time and accelerate spend grinding on **NVIDIA, AMD, and Intel** Vulkan 1.1+ GPUs:
+  - **Zero link-time Vulkan dependency:** `libvulkan.so.1` (Linux) and `vulkan-1.dll` (Windows) are loaded dynamically at runtime via `dlopen` / `LoadLibraryExA`. On headless servers or driverless systems, `pqsb-recover` never fails to start and falls back cleanly to CPU-only signing.
   - **Discrete GPU priority & software-driver skip:** Automatically prefers discrete GPUs (NVIDIA / AMD) over integrated GPUs and skips CPU software renderers (`llvmpipe` / SwiftShader) so they never compete with native CPU search threads.
-  - **Built-in startup parity gate:** Before registering a Vulkan GPU, `pqsb-recover` runs both the mode 0 ABI v5 shader probe and `lygos-qsb`'s 4-mode `lqsb_gpu_check` GPU-vs-CPU parity verification, rejecting any misbehaving driver automatically.
+  - **Built-in startup parity gate:** Before registering a Vulkan GPU, `pqsb-recover` runs both the mode 0 TV7 ABI probe and `lygos-qsb`'s `lqsb_gpu_check` 8-job GPU-vs-CPU parity verification (covering chain and star topologies across all lock kinds), rejecting any misbehaving driver automatically.
 - **Fallback, override & safety (all GPU backends):**
   - If no compatible hardware GPU or driver is available (such as in a headless VM), `pqsb-recover` falls back seamlessly to CPU-only signing.
   - Pass `--no-gpu` on any command (`spend`, `recover`, `doctor`) to disable GPU acceleration and run strictly on the CPU.
@@ -244,7 +248,7 @@ To recover funds without ever putting your BIP-39 mnemonic on an internet-connec
 
 ```bash
 sha256sum -c --ignore-missing SHA256SUMS.txt
-gh attestation verify pqsb-recover-v0.4.0-x86_64-unknown-linux-musl.tar.gz \
+gh attestation verify pqsb-recover-v0.5.0-x86_64-unknown-linux-musl.tar.gz \
   --repo LygosLabs/pqsb-recover
 ```
 
@@ -307,7 +311,7 @@ pqsb-recover --state-file /path/to/offline-usb/pqsb-state.json \
 
 Offline signing (`recover --offline-utxo` and `spend --offline-utxo`) verifies:
 1. `spent_txo_count == 0` and verified history (`history_known == true`; exports from Bitcoin Core `--rpc-url` / `scantxoutset` fail closed unless explicitly overridden with `--allow-unknown-history` or confirmed interactively in the wizard), plus no existing burn record for `(network, kind, index, script_hash)` in the offline burn ledger.
-2. Every funding transaction's computed txid and output `scriptPubKey` match the lock derived from your seed (and Lean byte-certificates pass for `tags-80`/`pins-80`).
+2. Every funding transaction's computed txid and output `scriptPubKey` match the lock derived from your seed (and Lean byte-certificates pass for all six certified SegWit kinds).
 3. Every assembled spend passes the full pure-Rust consensus and policy gate before anything is emitted or saved.
 4. Every signed vault is durably recorded as burned in the offline ledger, and `signed.json` (`SignedSpendFile`, carrying per-transaction `raw_tx_sha256` and `txid`) is written atomically (`fsync` + rename) with its file SHA-256 checksum printed.
 5. Passing `--qr` renders an animated **BBQr v1 (`B$2T`)** terminal QR code directly in pure Rust (scannable by **Sparrow Wallet** and **Nunchuk** with zero USB transfer back). You can also render a terminal QR code for any derived deposit address via `pqsb-recover derive --kind tags-80 --index 0 --qr`.
@@ -367,7 +371,7 @@ PQSB vaults are hash-based one-time locks. Every valid spend reveals cryptograph
 
 ### Environment & backend health (`doctor`)
 
-Run `pqsb-recover doctor` before a recovery (or whenever a scan/spend fails) to verify CPU SHA-256 acceleration (`x86-64 SHA-NI` / `ARMv8 SHA-2`), GPU acceleration (macOS Apple Metal ABI v5 probe, Linux/Windows Vulkan ABI v5 + 4-mode parity check, or `--no-gpu` / CPU-only status), Lean byte-certificates (`tags-80`, `pins-80`), local ledger permissions, chain backend reachability, genesis block match against `--network`, and live fee estimates:
+Run `pqsb-recover doctor` before a recovery (or whenever a scan/spend fails) to verify CPU SHA-256 acceleration (`x86-64 SHA-NI` / `ARMv8 SHA-2`), GPU acceleration (macOS Apple Metal TV7 probe + `lqsb_gpu_check` parity check, Linux/Windows Vulkan TV7 + `lqsb_gpu_check` parity check, or `--no-gpu` / CPU-only status), Lean byte-certificates (`tags-79-h256-turbo`, `tags-87-h256`, `tags-80-v2`, `tags-87`, `tags-80`, `pins-80`), local ledger permissions, chain backend reachability, genesis block match against `--network`, and live fee estimates:
 
 ```bash
 # Full online diagnostics on mainnet (or pass --network / --esplora / --rpc-url)
@@ -399,40 +403,24 @@ pqsb-recover --json status
 
 ---
 
-## Verifying Derivation Independently
+## Verifying Derivation & Formal Proofs Independently
 
-You do not have to trust `pqsb-recover`'s Rust code on faith. The vault derivation specification is completely open, frozen, and pinned by independent Python reference vectors:
+You do not have to trust `pqsb-recover` on faith. All PQSB cryptographic locks, TV7 GPU kernels, Lean 4 formal proofs, and independent Python reference vectors live in the public MIT-licensed [`LygosLabs/lygos-qsb`](https://github.com/LygosLabs/lygos-qsb) repository, which `pqsb-recover` imports directly by pinned release tag (`v0.3.1`):
 
 - **Normative specification**: [`docs/derivation-v1.md`](docs/derivation-v1.md) — defines SLIP-21 (`"Lygos PQSB"`), vault labels, keyed HMAC-SHA256 streams, scalar window drawing, and the BIP-66 signature-encoding predicate.
-- **PQSB v1 vectors & independent Python implementation**:
-  - [`crates/lygos-qsb/tests/vectors/pqsb-v1/vectors.json`](crates/lygos-qsb/tests/vectors/pqsb-v1/vectors.json) — 8 derivation cases across all 4 networks, `legacy-124`, `pins-80`, and test layouts, plus 4 byte-exact test-length spends and 6 spec edge-case suites.
-  - [`crates/lygos-qsb/tests/vectors/pqsb-v1/gen/gen_vectors.py`](crates/lygos-qsb/tests/vectors/pqsb-v1/gen/gen_vectors.py) — standalone pure-Python implementation of `derivation-v1.md` sharing zero code with Rust.
-- **Tags-80 (`tags113`) vectors**: [`crates/lygos-qsb/tests/vectors/tags113/vectors.json`](crates/lygos-qsb/tests/vectors/tags113/vectors.json) — derivation vectors, Lean kernel cross-checks, and script fixtures.
-- **Mainnet fixtures**: [`crates/lygos-qsb/tests/vectors/espresso-mainnet/`](crates/lygos-qsb/tests/vectors/espresso-mainnet/) — mined Bitcoin mainnet PQSB funding and spend transactions.
+- **Core library, Lean 4.36 proofs & reference vectors**: [`LygosLabs/lygos-qsb`](https://github.com/LygosLabs/lygos-qsb) — houses the complete Rust PQSB library, 3-way differential conformance suite, self-contained Lean 4.36 proof suite (`proofs/pqsb-lean`), independent pure-Python vector generators (`tests/vectors/pqsb-v1`, `tests/vectors/tags113`), and mined mainnet fixtures (`tests/vectors/espresso-mainnet`).
 
-Run the full verification suite locally:
+Run the `pqsb-recover` verification suite locally (including pinned frozen vectors across all 8 lock kinds, Lean script certificate verification, and real Bitcoin Core 26.0 `libbitcoinconsensus` checks):
 
 ```bash
-# Verify Rust derivation & spend outputs against frozen independent vectors
-cargo test -p lygos-qsb --test vectors
-cargo test -p lygos-qsb --test tags
-
-# Run all workspace tests (includes differential script checks against libbitcoinconsensus)
+# Run all workspace unit & integration tests (includes real production tags-79-h256-turbo spend + consensus check)
 cargo test --workspace
 
-# Run fast end-to-end pqsb-recover integration tests at test lengths
+# Run fast end-to-end pqsb-recover integration tests across all 8 lock kinds at test lengths
 cargo test -p pqsb-recover --features test-lengths
 ```
 
-To regenerate `pqsb-v1/vectors.json` from scratch against Espresso Systems' reference implementation (at revision `944bc93`), run in isolated Python mode and compare byte-for-byte:
-
-```bash
-python3 -I -B crates/lygos-qsb/tests/vectors/pqsb-v1/gen/gen_vectors.py \
-  /path/to/pqsb/pqai-btc-everything/implementation-app \
-  | diff -u crates/lygos-qsb/tests/vectors/pqsb-v1/vectors.json -
-```
-
-Any difference in the `derivation` or `spends` sections indicates a bug — version 1 derivation rules never change for funded vaults.
+Any discrepancy in pinned derivation vectors fails CI immediately — version 1 derivation rules never change for funded vaults.
 
 ---
 
@@ -446,7 +434,7 @@ See [`SECURITY.md`](SECURITY.md) for the complete security model, seed handling 
 
 Licensed under the **MIT License** ([`LICENSE`](LICENSE)).
 
-Portions of `crates/lygos-qsb` are ported from Espresso Systems' Practical Quantum Safe Bitcoin reference implementation (MIT License).
+Portions of `lygos-qsb` (imported from [`LygosLabs/lygos-qsb`](https://github.com/LygosLabs/lygos-qsb)) are ported from Espresso Systems' Practical Quantum Safe Bitcoin reference implementation (MIT License).
 
 ---
 

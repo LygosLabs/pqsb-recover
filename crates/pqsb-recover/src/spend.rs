@@ -16,7 +16,8 @@ use bitcoin::{Address, Amount, Script, ScriptBuf, Transaction, TxOut, Txid};
 use lygos_qsb::kind::{Family, LockKind, VaultLock};
 use lygos_qsb::search::{self, Checkpoint, Control, Outcome};
 use lygos_qsb::spend::{
-    aligned_script_len, is_payment_destination, Funding, SearchSeed, SpendMode, SpendTemplate,
+    aligned_script_len, is_payment_destination, EpochWidth, Funding, SearchSeed, SpendMode,
+    SpendTemplate,
 };
 use lygos_qsb::{gate, Network};
 use serde::{Deserialize, Serialize};
@@ -213,7 +214,8 @@ enum SearchOutcome {
 }
 
 /// Derives public metadata for `(network, kind, index)` and verifies its Lean script certificate
-/// where applicable (`tags-80`, `pins-80`).
+/// where applicable (`tags-79-h256-turbo`, `tags-87-h256`, `tags-80-v2`, `tags-87`, `tags-80`,
+/// `pins-80`).
 pub fn derive_vault_info(
     slip21_key: &[u8; 32],
     network: Network,
@@ -349,9 +351,12 @@ pub fn derive_test_lock(
     index: u32,
 ) -> Result<VaultLock> {
     use lygos_qsb::derive::fixtures;
-    use lygos_qsb::kind::{test_lengths, Layout};
+    use lygos_qsb::kind::{test_lengths, Layout, TagsH256Layout};
     use lygos_qsb::legacy::LegacyLock;
     use lygos_qsb::pins::PinsLock;
+    use lygos_qsb::tags_87::Tags87Lock;
+    use lygos_qsb::tags_h256::TagsH256Lock;
+    use lygos_qsb::tags_v2::TagsV2Lock;
 
     match kind {
         LockKind::Legacy124 => {
@@ -383,6 +388,49 @@ pub fn derive_test_lock(
                 fixtures::vault_key(slip21_key, network, &Layout::Pins(layout.clone()), index)?;
             let secrets = fixtures::pins(&vk, &layout)?;
             Ok(VaultLock::Pins(Box::new(PinsLock::new(layout, secrets)?)))
+        }
+        LockKind::Tags80V2 => {
+            let layout = test_lengths::tags_v2();
+            let vk =
+                fixtures::vault_key(slip21_key, network, &Layout::TagsV2(layout.clone()), index)?;
+            Ok(VaultLock::TagsV2(Box::new(TagsV2Lock::from_key(
+                &vk, layout,
+            )?)))
+        }
+        LockKind::Tags87 => {
+            let layout = test_lengths::tags_87();
+            let vk =
+                fixtures::vault_key(slip21_key, network, &Layout::Tags87(layout.clone()), index)?;
+            Ok(VaultLock::Tags87(Box::new(Tags87Lock::from_key(
+                &vk, layout,
+            )?)))
+        }
+        LockKind::Tags79H256Turbo => {
+            let layout = TagsH256Layout {
+                kind_label: "tags-79-h256-turbo",
+                ..test_lengths::tags_h256()
+            };
+            let vk = fixtures::vault_key(
+                slip21_key,
+                network,
+                &Layout::TagsH256(layout.clone()),
+                index,
+            )?;
+            Ok(VaultLock::TagsH256(Box::new(TagsH256Lock::from_key(
+                &vk, layout,
+            )?)))
+        }
+        LockKind::Tags87H256 => {
+            let layout = test_lengths::tags_h256();
+            let vk = fixtures::vault_key(
+                slip21_key,
+                network,
+                &Layout::TagsH256(layout.clone()),
+                index,
+            )?;
+            Ok(VaultLock::TagsH256(Box::new(TagsH256Lock::from_key(
+                &vk, layout,
+            )?)))
         }
         other => Err(RecoverError::InvalidInput(format!(
             "unsupported lock kind for test-lengths: {other}"
@@ -619,12 +667,28 @@ fn prepare_spend_core(
         &mut warnings,
     )?;
 
-    let mut tpl = SpendTemplate::for_funding(req.kind.family(), &funding, plan.outputs.clone())?
-        .with_mode(req.mode)?;
+    let mut tpl =
+        SpendTemplate::for_kind(req.kind, &funding, plan.outputs.clone())?.with_mode(req.mode)?;
     let (search_seed, resume_cp) =
         load_or_create_search_state(req, &script_hash, &funding, &plan, ledger)?;
-    if let Some(width) = resume_cp.as_ref().and_then(|cp| cp.width) {
-        tpl = tpl.with_width(width);
+    if let Some(cp) = resume_cp.as_ref() {
+        if let Some(width) = cp.width {
+            let expected = EpochWidth::for_kind(req.kind);
+            if matches!(
+                req.kind,
+                LockKind::Tags79H256Turbo
+                    | LockKind::Tags87H256
+                    | LockKind::Tags80V2
+                    | LockKind::Tags87
+            ) && width != expected
+            {
+                return Err(RecoverError::Ledger(format!(
+                    "saved checkpoint for {} uses incompatible epoch width {width:?} (expected {expected:?})",
+                    req.kind.id()
+                )));
+            }
+            tpl = tpl.with_width(width);
+        }
     }
 
     let effective_sat_vb = plan.fee_sats.div_ceil(plan.vsize_bound.max(1));
@@ -1023,17 +1087,24 @@ fn parse_payment_address(addr_str: &str, network: Network, role: &str) -> Result
 }
 
 fn lock_vsize_bound(lock: &VaultLock, out_scripts: &[&[u8]], mode: SpendMode) -> u64 {
+    let nonce_script_len = match mode {
+        SpendMode::FreshAligned => aligned_script_len(out_scripts),
+        SpendMode::Fresh | SpendMode::TwoLevel => 34,
+    };
     match lock {
         VaultLock::Legacy(legacy_lock) => legacy_lock.public().spend_size(out_scripts),
-        VaultLock::Pins(pins_lock) => {
-            let nonce_script_len = match mode {
-                SpendMode::FreshAligned => aligned_script_len(out_scripts),
-                SpendMode::Fresh | SpendMode::TwoLevel => 34,
-            };
-            pins_lock
-                .public()
-                .spend_vsize_with(out_scripts, nonce_script_len)
-        }
+        VaultLock::Pins(pins_lock) => pins_lock
+            .public()
+            .spend_vsize_with(out_scripts, nonce_script_len),
+        VaultLock::TagsV2(v2_lock) => v2_lock
+            .public()
+            .spend_vsize_with(out_scripts, nonce_script_len),
+        VaultLock::Tags87(t87_lock) => t87_lock
+            .public()
+            .spend_vsize_with(out_scripts, nonce_script_len),
+        VaultLock::TagsH256(h256_lock) => h256_lock
+            .public()
+            .spend_vsize_with(out_scripts, nonce_script_len),
     }
 }
 
@@ -1288,6 +1359,12 @@ fn load_or_create_search_state(
                 RecoverError::Ledger(format!("corrupt checkpoint_hex in ledger: {e}"))
             })?;
             let checkpoint = Checkpoint::from_bytes(&cp_bytes)?;
+            if checkpoint.mode != req.mode {
+                return Err(RecoverError::Ledger(format!(
+                    "saved checkpoint binary mode '{}' disagrees with requested spend mode '{}'",
+                    checkpoint.mode, req.mode
+                )));
+            }
             return Ok((search_seed, Some(checkpoint)));
         }
     }
@@ -1322,6 +1399,23 @@ fn build_checkpoint_record(
     }
 }
 
+fn gate_rejected(label: &str, err: &lygos_qsb::QsbError) -> RecoverError {
+    RecoverError::SafetyCheck(format!(
+        "consensus/policy gate rejected assembled {label} spend: {err}"
+    ))
+}
+
+fn finalize_search_outcome<T, F>(outcome: Outcome<T>, assemble_and_gate: F) -> Result<SearchOutcome>
+where
+    F: FnOnce(T) -> Result<Transaction>,
+{
+    match outcome {
+        Outcome::Found(found) => Ok(SearchOutcome::Signed(assemble_and_gate(found)?)),
+        Outcome::Cancelled(cp) => Ok(SearchOutcome::Cancelled(cp)),
+        Outcome::Exhausted(cp) => Ok(SearchOutcome::Exhausted(cp)),
+    }
+}
+
 fn execute_search_and_assemble(
     lock: &VaultLock,
     req: &SpendRequest,
@@ -1331,70 +1425,66 @@ fn execute_search_and_assemble(
     resume_cp: Option<&Checkpoint>,
     control: &Control,
 ) -> Result<SearchOutcome> {
-    let mut search_opts = search::Options::default();
+    let mut opts = search::Options::default();
     if req.threads > 0 {
-        search_opts.threads = req.threads;
+        opts.threads = req.threads;
     }
-    search_opts.check()?;
+    opts.check()?;
     let engine: Box<dyn search::Engine> = if req.no_gpu {
-        Box::new(search::Cpu(search_opts))
+        Box::new(search::Cpu(opts))
     } else {
-        lygos_qsb::gpu::engine(search_opts)
+        lygos_qsb::gpu::engine(opts)
     };
+    let eng = engine.as_ref();
+    let cap = opts.max_nonces;
+    let mode = req.mode;
 
     match lock {
-        VaultLock::Pins(pins_lock) => {
-            match search::pins_on(
-                engine.as_ref(),
-                pins_lock,
-                tpl,
-                search_seed,
-                resume_cp,
-                control,
-                search_opts.max_nonces,
-            )? {
-                Outcome::Found(found) => {
-                    let signed_tx =
-                        pins_lock.assemble_as(&found.tx, funding, &found.sol, req.mode)?;
-                    // Mandatory independent pure-Rust consensus + policy gate check.
-                    gate::verify_pins_as(pins_lock.public(), funding, &signed_tx, req.mode)
-                        .map_err(|e| {
-                            RecoverError::SafetyCheck(format!(
-                                "consensus/policy gate rejected assembled pins spend: {e}"
-                            ))
-                        })?;
-                    Ok(SearchOutcome::Signed(signed_tx))
-                }
-                Outcome::Cancelled(cp) => Ok(SearchOutcome::Cancelled(cp)),
-                Outcome::Exhausted(cp) => Ok(SearchOutcome::Exhausted(cp)),
-            }
-        }
-        VaultLock::Legacy(legacy_lock) => {
-            match search::legacy_on(
-                engine.as_ref(),
-                legacy_lock,
-                tpl,
-                search_seed,
-                resume_cp,
-                control,
-                search_opts.max_nonces,
-            )? {
-                Outcome::Found(found) => {
-                    let signed_tx = legacy_lock.assemble(&found.tx, funding, &found.choice)?;
-                    // Mandatory independent pure-Rust consensus + policy gate check.
-                    gate::verify_legacy(legacy_lock.public(), funding, &signed_tx).map_err(
-                        |e| {
-                            RecoverError::SafetyCheck(format!(
-                                "consensus/policy gate rejected assembled legacy spend: {e}"
-                            ))
-                        },
-                    )?;
-                    Ok(SearchOutcome::Signed(signed_tx))
-                }
-                Outcome::Cancelled(cp) => Ok(SearchOutcome::Cancelled(cp)),
-                Outcome::Exhausted(cp) => Ok(SearchOutcome::Exhausted(cp)),
-            }
-        }
+        VaultLock::Pins(l) => finalize_search_outcome(
+            search::pins_on(eng, l, tpl, search_seed, resume_cp, control, cap)?,
+            |found| {
+                let tx = l.assemble_as(&found.tx, funding, &found.sol, mode)?;
+                gate::verify_pins_as(l.public(), funding, &tx, mode)
+                    .map_err(|e| gate_rejected("pins", &e))?;
+                Ok(tx)
+            },
+        ),
+        VaultLock::TagsV2(l) => finalize_search_outcome(
+            search::tags_v2_on(eng, l, tpl, search_seed, resume_cp, control, cap)?,
+            |found| {
+                let tx = l.assemble_as(&found.tx, funding, &found.sol, mode)?;
+                gate::verify_tags_v2_as(l.public(), funding, &tx, mode)
+                    .map_err(|e| gate_rejected("tags-80-v2", &e))?;
+                Ok(tx)
+            },
+        ),
+        VaultLock::Tags87(l) => finalize_search_outcome(
+            search::tags_87_on(eng, l, tpl, search_seed, resume_cp, control, cap)?,
+            |found| {
+                let tx = l.assemble_as(&found.tx, funding, &found.sol, mode)?;
+                gate::verify_tags_87_as(l.public(), funding, &tx, mode)
+                    .map_err(|e| gate_rejected("tags-87", &e))?;
+                Ok(tx)
+            },
+        ),
+        VaultLock::TagsH256(l) => finalize_search_outcome(
+            search::tags_h256_on(eng, l, tpl, search_seed, resume_cp, control, cap)?,
+            |found| {
+                let tx = l.assemble_as(&found.tx, funding, &found.sol, mode)?;
+                gate::verify_tags_h256_as(l.public(), funding, &tx, mode)
+                    .map_err(|e| gate_rejected(req.kind.id(), &e))?;
+                Ok(tx)
+            },
+        ),
+        VaultLock::Legacy(l) => finalize_search_outcome(
+            search::legacy_on(eng, l, tpl, search_seed, resume_cp, control, cap)?,
+            |found| {
+                let tx = l.assemble(&found.tx, funding, &found.choice)?;
+                gate::verify_legacy(l.public(), funding, &tx)
+                    .map_err(|e| gate_rejected("legacy", &e))?;
+                Ok(tx)
+            },
+        ),
     }
 }
 
@@ -1467,6 +1557,26 @@ fn verify_signed_tx_with_lock(
             gate::verify_pins_as(pins_lock.public(), &funding, spend_tx, mode).map_err(|e| {
                 RecoverError::SafetyCheck(format!("pins spend gate verification failed: {e}"))
             })?;
+        }
+        VaultLock::TagsV2(v2_lock) => {
+            gate::verify_tags_v2_as(v2_lock.public(), &funding, spend_tx, mode).map_err(|e| {
+                RecoverError::SafetyCheck(format!("tags-80-v2 spend gate verification failed: {e}"))
+            })?;
+        }
+        VaultLock::Tags87(t87_lock) => {
+            gate::verify_tags_87_as(t87_lock.public(), &funding, spend_tx, mode).map_err(|e| {
+                RecoverError::SafetyCheck(format!("tags-87 spend gate verification failed: {e}"))
+            })?;
+        }
+        VaultLock::TagsH256(h256_lock) => {
+            gate::verify_tags_h256_as(h256_lock.public(), &funding, spend_tx, mode).map_err(
+                |e| {
+                    RecoverError::SafetyCheck(format!(
+                        "{} spend gate verification failed: {e}",
+                        kind.id()
+                    ))
+                },
+            )?;
         }
         VaultLock::Legacy(legacy_lock) => {
             gate::verify_legacy(legacy_lock.public(), &funding, spend_tx).map_err(|e| {

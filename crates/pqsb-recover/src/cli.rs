@@ -54,7 +54,8 @@ use crate::watch::{
 };
 use crate::wizard;
 
-pub(crate) const DEFAULT_KINDS_CSV: &str = "tags-80,pins-80,mpins-80-dev,legacy-124";
+pub(crate) const DEFAULT_KINDS_CSV: &str =
+    "tags-79-h256-turbo,tags-87-h256,tags-80-v2,tags-87,tags-80,pins-80,mpins-80-dev,legacy-124";
 
 const CLI_AFTER_HELP: &str = "\
 EXAMPLES:
@@ -324,6 +325,14 @@ impl From<NetworkArg> for Network {
 /// Supported PQSB vault lock kinds.
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum LockKindArg {
+    #[value(name = "tags-79-h256-turbo")]
+    Tags79H256Turbo,
+    #[value(name = "tags-87-h256")]
+    Tags87H256,
+    #[value(name = "tags-80-v2")]
+    Tags80V2,
+    #[value(name = "tags-87")]
+    Tags87,
     #[value(name = "tags-80")]
     Tags80,
     #[value(name = "pins-80")]
@@ -337,6 +346,10 @@ pub enum LockKindArg {
 impl From<LockKindArg> for LockKind {
     fn from(value: LockKindArg) -> Self {
         match value {
+            LockKindArg::Tags79H256Turbo => Self::Tags79H256Turbo,
+            LockKindArg::Tags87H256 => Self::Tags87H256,
+            LockKindArg::Tags80V2 => Self::Tags80V2,
+            LockKindArg::Tags87 => Self::Tags87,
             LockKindArg::Tags80 => Self::Tags80,
             LockKindArg::Pins80 => Self::Pins80,
             LockKindArg::Mpins80Dev => Self::Mpins80Dev,
@@ -1702,10 +1715,10 @@ fn render_status_spent_section(
         report.unbroadcast_count,
     );
     println!(
-        "{:<8}  {:<12}  {:>6}  {:<11}  {:<13}  {:<16}  Spend Txid",
+        "{:<8}  {:<18}  {:>6}  {:<11}  {:<13}  {:<16}  Spend Txid",
         "Network", "Kind", "Index", "Status", "Mode", "ScriptHash",
     );
-    println!("{}", style.dim(&"-".repeat(138)));
+    println!("{}", style.dim(&"-".repeat(144)));
 
     for rec in &report.spent {
         let status_badge = if rec.broadcast {
@@ -1715,7 +1728,7 @@ fn render_status_spent_section(
         };
         let hash_prefix: String = rec.script_hash.chars().take(16).collect();
         println!(
-            "{:<8}  {:<12}  {:>6}  {}  {:<13}  {:<16}  {}",
+            "{:<8}  {:<18}  {:>6}  {}  {:<13}  {:<16}  {}",
             rec.network,
             rec.kind,
             rec.index,
@@ -1761,14 +1774,14 @@ fn render_status_checkpoints_section(report: &StatusReport, style: Style) {
         report.checkpoint_count,
     );
     println!(
-        "{:<8}  {:<12}  {:>6}  {:<13}  {:>14}  {:>14}  {:>10}  Destination",
+        "{:<8}  {:<18}  {:>6}  {:<13}  {:>14}  {:>14}  {:>10}  Destination",
         "Network", "Kind", "Index", "Mode", "Tries", "Amount sats", "Fee sats",
     );
-    println!("{}", style.dim(&"-".repeat(126)));
+    println!("{}", style.dim(&"-".repeat(132)));
 
     for cp in &report.checkpoints {
         println!(
-            "{:<8}  {:<12}  {:>6}  {:<13}  {:>14}  {:>14}  {:>10}  {}",
+            "{:<8}  {:<18}  {:>6}  {:<13}  {:>14}  {:>14}  {:>10}  {}",
             cp.network,
             cp.kind,
             cp.index,
@@ -1834,24 +1847,14 @@ fn check_runtime() -> DoctorCheck {
 
 fn check_gpu(cli: &Cli) -> DoctorCheck {
     match gpu::probe_gpu(cli.no_gpu) {
-        GpuStatus::Active { backend, device } => {
-            let detail = if backend == "Vulkan" {
-                format!(
-                    "{device} ({backend}, ABI v{} + parity verified)",
-                    lygos_qsb::gpu::TABLE_VERSION
-                )
-            } else {
-                format!(
-                    "{device} ({backend}, ABI v{} verified)",
-                    lygos_qsb::gpu::TABLE_VERSION
-                )
-            };
-            DoctorCheck {
-                name: "gpu",
-                status: CheckStatus::Pass,
-                detail,
-            }
-        }
+        GpuStatus::Active { backend, device } => DoctorCheck {
+            name: "gpu",
+            status: CheckStatus::Pass,
+            detail: format!(
+                "{device} ({backend}, ABI v{} + parity verified)",
+                lygos_qsb::gpu::TABLE_VERSION
+            ),
+        },
         GpuStatus::DisabledByFlag => DoctorCheck {
             name: "gpu",
             status: CheckStatus::Pass,
@@ -1876,36 +1879,52 @@ fn check_gpu(cli: &Cli) -> DoctorCheck {
 
 fn check_lean_certificates(network: Network) -> DoctorCheck {
     let test_key = [0u8; 32];
-    let tags = derive_vault_info(&test_key, network, LockKind::Tags80, 0);
-    let pins = derive_vault_info(&test_key, network, LockKind::Pins80, 0);
-    match (tags, pins) {
-        (Ok(t), Ok(p)) if t.lean_cert_verified && p.lean_cert_verified => DoctorCheck {
-            name: "lean_certificates",
-            status: CheckStatus::Pass,
-            detail: format!(
-                "tags-80 ({} B) and pins-80 ({} B) exact Lean byte-certificates verified on {network}",
-                ui::format_sats_commas(u64::try_from(t.script_bytes).unwrap_or(u64::MAX)),
-                ui::format_sats_commas(u64::try_from(p.script_bytes).unwrap_or(u64::MAX)),
-            ),
-        },
-        (Ok(t), Ok(p)) => DoctorCheck {
-            name: "lean_certificates",
-            status: CheckStatus::Fail,
-            detail: format!(
-                "unexpected Lean certificate status: tags-80={}, pins-80={}",
-                t.lean_cert_verified, p.lean_cert_verified
-            ),
-        },
-        (Err(err), _) => DoctorCheck {
-            name: "lean_certificates",
-            status: CheckStatus::Fail,
-            detail: format!("tags-80 Lean certificate check failed: {err}"),
-        },
-        (_, Err(err)) => DoctorCheck {
-            name: "lean_certificates",
-            status: CheckStatus::Fail,
-            detail: format!("pins-80 Lean certificate check failed: {err}"),
-        },
+    let certified_kinds = [
+        LockKind::Tags79H256Turbo,
+        LockKind::Tags87H256,
+        LockKind::Tags80V2,
+        LockKind::Tags87,
+        LockKind::Tags80,
+        LockKind::Pins80,
+    ];
+    let mut verified = Vec::with_capacity(certified_kinds.len());
+    for kind in certified_kinds {
+        match derive_vault_info(&test_key, network, kind, 0) {
+            Ok(info) if info.lean_cert_verified => {
+                verified.push(format!(
+                    "{} ({} B)",
+                    kind.id(),
+                    ui::format_sats_commas(u64::try_from(info.script_bytes).unwrap_or(u64::MAX)),
+                ));
+            }
+            Ok(info) => {
+                return DoctorCheck {
+                    name: "lean_certificates",
+                    status: CheckStatus::Fail,
+                    detail: format!(
+                        "unexpected Lean certificate status for {}: {}",
+                        kind.id(),
+                        info.lean_cert_verified
+                    ),
+                };
+            }
+            Err(err) => {
+                return DoctorCheck {
+                    name: "lean_certificates",
+                    status: CheckStatus::Fail,
+                    detail: format!("{} Lean certificate check failed: {err}", kind.id()),
+                };
+            }
+        }
+    }
+
+    DoctorCheck {
+        name: "lean_certificates",
+        status: CheckStatus::Pass,
+        detail: format!(
+            "{} exact Lean byte-certificates verified on {network}",
+            verified.join(", "),
+        ),
     }
 }
 
@@ -3643,10 +3662,10 @@ pub(crate) fn render_scan_report_styled(
 
     println!();
     println!(
-        "{:<12}  {:>6}  {:<11}  {:>15}  {:>5}  {:>5}  {:<64}  Warnings",
+        "{:<18}  {:>6}  {:<11}  {:>15}  {:>5}  {:>5}  {:<64}  Warnings",
         "Kind", "Index", "Status", "Balance sats", "UTXOs", "Spent", "Address / ScriptHash",
     );
-    println!("{}", style.dim(&"-".repeat(138)));
+    println!("{}", style.dim(&"-".repeat(144)));
 
     for vault in &report.vaults {
         let target = vault
@@ -3659,7 +3678,7 @@ pub(crate) fn render_scan_report_styled(
             style.yellow(&format!("{} warning(s)", vault.warnings.len()))
         };
         println!(
-            "{:<12}  {:>6}  {}  {:>15}  {:>5}  {:>5}  {:<64}  {}",
+            "{:<18}  {:>6}  {}  {:>15}  {:>5}  {:>5}  {:<64}  {}",
             vault.kind.id(),
             vault.index,
             style.status_badge_padded(vault.status, 11),
@@ -4142,8 +4161,20 @@ mod tests {
     fn doctor_lean_certificates_pass() {
         let check = check_lean_certificates(Network::Mainnet);
         assert_eq!(check.status, CheckStatus::Pass);
-        assert!(check.detail.contains("tags-80"));
-        assert!(check.detail.contains("pins-80"));
+        for id in [
+            "tags-79-h256-turbo",
+            "tags-87-h256",
+            "tags-80-v2",
+            "tags-87",
+            "tags-80",
+            "pins-80",
+        ] {
+            assert!(
+                check.detail.contains(id),
+                "expected {id} in doctor lean_certificates detail: {}",
+                check.detail
+            );
+        }
     }
 
     #[test]

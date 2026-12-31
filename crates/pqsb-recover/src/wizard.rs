@@ -1496,7 +1496,7 @@ fn select_vault_index_from_list(
         );
         eprintln!(
             "  [{num}] {} #{:<4} | {} | {}",
-            style.bold(&format!("{:<12}", vault.kind.id())),
+            style.bold(&format!("{:<18}", vault.kind.id())),
             vault.index,
             style.green_bold(&ui::format_sats_btc(vault.balance_sats)),
             target,

@@ -186,7 +186,7 @@ pub fn format_sats_commas(sats: u64) -> String {
     let mut out = String::with_capacity(len.saturating_add(len / 3));
     for (idx, ch) in digits.chars().enumerate() {
         let remaining = len.saturating_sub(idx);
-        if idx > 0 && remaining % 3 == 0 {
+        if idx > 0 && remaining.is_multiple_of(3) {
             out.push(',');
         }
         out.push(ch);
@@ -296,6 +296,9 @@ pub fn cpu_sha256_acceleration() -> &'static str {
 /// Approximate expected mean search tries for human progress context only.
 pub fn expected_mean_tries(kind: LockKind, mode: SpendMode) -> u64 {
     match (kind, mode) {
+        (LockKind::Tags79H256Turbo, _) => 10_880_000,
+        (LockKind::Tags80V2, _) => 41_500_000,
+        (LockKind::Tags87 | LockKind::Tags87H256, _) => 2_770_000_000,
         (LockKind::Legacy124, _) => 1u64 << 26,
         (LockKind::Tags80 | LockKind::Pins80 | LockKind::Mpins80Dev, SpendMode::TwoLevel) => {
             1u64 << 30
@@ -996,10 +999,10 @@ fn format_grind_progress_line(
         }
     };
 
-    let mode_tag = if cfg.gpu_active && cfg.mode == SpendMode::FreshAligned {
-        "aligned"
-    } else {
-        cfg.mode.id()
+    let mode_tag = match cfg.mode {
+        SpendMode::FreshAligned if cfg.gpu_active || cfg.kind.id().len() > 12 => "aligned",
+        SpendMode::TwoLevel if cfg.kind.id().len() > 12 => "2L",
+        _ => cfg.mode.id(),
     };
     let engine_tag = if cfg.gpu_active {
         format!("{effective_threads}T+G")
@@ -1316,63 +1319,67 @@ mod tests {
 
     #[test]
     fn grind_and_scan_progress_lines_stay_within_78_columns() {
-        for mode in [SpendMode::TwoLevel, SpendMode::FreshAligned] {
-            for styled in [false, true] {
-                for gpu_active in [false, true] {
-                    let cfg = GrindProgressConfig {
-                        enabled: true,
-                        style: Style { enabled: styled },
-                        kind: LockKind::Mpins80Dev,
-                        index: 99,
-                        mode,
-                        threads: 128,
-                        gpu_active,
-                        resumed_tries: 0,
-                        done_before: 0,
-                        search_active: None,
-                    };
-                    for (secs, tries, rate_tries) in [
-                        (59 * 60 + 59, 3_000_000_000, 999_900_000),
-                        (10 * 3600, 999_900_000, 999_900_000),
-                        (5, 999_900_000, 999_500_000),
-                    ] {
-                        let line = format_grind_progress_line(
-                            cfg,
-                            128,
-                            0,
-                            Duration::from_secs(secs),
-                            rate_tries,
-                            tries,
-                            expected_mean_tries(LockKind::Mpins80Dev, mode),
-                        );
-                        let width = visible_char_count(&line);
-                        assert!(
-                            width <= 78,
-                            "grind line exceeded 78 visible cols ({width}): {line}"
-                        );
+        for kind in [LockKind::Mpins80Dev, LockKind::Tags79H256Turbo] {
+            for mode in [SpendMode::TwoLevel, SpendMode::FreshAligned] {
+                for styled in [false, true] {
+                    for gpu_active in [false, true] {
+                        let cfg = GrindProgressConfig {
+                            enabled: true,
+                            style: Style { enabled: styled },
+                            kind,
+                            index: 99,
+                            mode,
+                            threads: 128,
+                            gpu_active,
+                            resumed_tries: 0,
+                            done_before: 0,
+                            search_active: None,
+                        };
+                        for (secs, tries, rate_tries) in [
+                            (59 * 60 + 59, 3_000_000_000, 999_900_000),
+                            (10 * 3600, 999_900_000, 999_900_000),
+                            (5, 999_900_000, 999_500_000),
+                        ] {
+                            let line = format_grind_progress_line(
+                                cfg,
+                                128,
+                                0,
+                                Duration::from_secs(secs),
+                                rate_tries,
+                                tries,
+                                expected_mean_tries(kind, mode),
+                            );
+                            let width = visible_char_count(&line);
+                            assert!(
+                                width <= 78,
+                                "grind line exceeded 78 visible cols ({width}): {line}"
+                            );
+                        }
                     }
                 }
             }
         }
 
-        let scan_watch = format_scan_progress_line(
-            Style { enabled: true },
-            "⠋",
-            Network::Testnet4,
-            "bitcoin-rpc",
-            LockKind::Mpins80Dev,
-            99,
-            12,
-            10,
-            Some(80),
-            59 * 60 + 59,
-        );
-        assert!(scan_watch.contains("12/80"));
-        assert!(
-            visible_char_count(&scan_watch) <= 78,
-            "scan line exceeded 78 visible cols ({}): {scan_watch}",
-            visible_char_count(&scan_watch)
-        );
+        for kind in [LockKind::Mpins80Dev, LockKind::Tags79H256Turbo] {
+            let scan_watch = format_scan_progress_line(
+                Style { enabled: true },
+                "⠋",
+                Network::Testnet4,
+                "bitcoin-rpc",
+                kind,
+                99,
+                12,
+                10,
+                Some(160),
+                59 * 60 + 59,
+            );
+            assert!(scan_watch.contains("12/160"));
+            assert!(
+                visible_char_count(&scan_watch) <= 78,
+                "scan line exceeded 78 visible cols ({}): {scan_watch}",
+                visible_char_count(&scan_watch)
+            );
+        }
     }
 
     #[test]

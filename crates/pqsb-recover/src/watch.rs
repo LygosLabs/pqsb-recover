@@ -571,11 +571,11 @@ fn verify_signed_spend_entry(
 
 /// Independently verifies a derived lock against the Lean-proven script bytes when available.
 ///
-/// For `tags-80` ([`PinRule::Tags`]) and `pins-80` ([`PinRule::First`]), this rebuilds the
-/// witnessScript via [`lygos_qsb::proven::script`], checks exact byte-for-byte equality with
-/// `lock.public().script`, checks [`lygos_qsb::proven::p2wsh`] equality with
-/// `lock.public().script_pubkey()`, and cross-checks `PinsLock::proven_script_pubkey()`.
-/// Any mismatch fails closed with [`RecoverError::SafetyCheck`].
+/// For all Lean-certified SegWit lock kinds (`tags-79-h256-turbo`, `tags-87-h256`, `tags-80-v2`,
+/// `tags-87`, `tags-80`, and `pins-80`), this rebuilds the witnessScript via [`lygos_qsb::proven`],
+/// enforces zero-RIPEMD on `tags-*-h256`, checks exact byte-for-byte equality with the lock's
+/// `script`, checks [`lygos_qsb::proven::p2wsh`] equality with `script_pubkey()`, and cross-checks
+/// `proven_script_pubkey()`. Any mismatch fails closed with [`RecoverError::SafetyCheck`].
 ///
 /// Returns `Ok(true)` if Lean-proven byte verification succeeded, or `Ok(false)` for kinds
 /// without a Lean script certificate (`legacy-124`, `mpins-80-dev`).
@@ -592,37 +592,110 @@ pub fn verify_lean_cert(lock: &VaultLock) -> Result<bool> {
                                 "Lean proven script rebuild failed: {e}"
                             ))
                         })?;
-                    if rebuilt != public.script {
-                        return Err(RecoverError::SafetyCheck(
-                            "derived witnessScript does not match Lean-proven script bytes"
-                                .to_owned(),
-                        ));
-                    }
-                    let proven_spk = proven::p2wsh(&rebuilt);
-                    let derived_spk = public.script_pubkey();
-                    if proven_spk.as_slice() != derived_spk.as_slice() {
-                        return Err(RecoverError::SafetyCheck(
-                            "derived P2WSH scriptPubKey does not match Lean-proven scriptPubKey"
-                                .to_owned(),
-                        ));
-                    }
-                    let secret_proven_spk = pins_lock.proven_script_pubkey().map_err(|e| {
-                        RecoverError::SafetyCheck(format!(
-                            "lock secret proven_script_pubkey check failed: {e}"
-                        ))
-                    })?;
-                    if secret_proven_spk != proven_spk {
-                        return Err(RecoverError::SafetyCheck(
-                            "lock secrets proven_script_pubkey diverges from public proven_script_pubkey"
-                                .to_owned(),
-                        ));
-                    }
-                    Ok(true)
+                    verify_rebuilt_p2wsh(&rebuilt, &public.script, &public.script_pubkey(), || {
+                        pins_lock.proven_script_pubkey()
+                    })
                 }
                 PinRule::Multi => Ok(false),
             }
         }
+        VaultLock::TagsV2(v2_lock) => {
+            let public = v2_lock.public();
+            let rebuilt = proven::tags_v2_script(
+                &public.shared_coms,
+                &public.bank0_coms,
+                &public.bank1_coms,
+                &public.pubkey,
+                &public.layout.d,
+                public.layout.pad_bytes,
+                &public.pad_seed,
+            )
+            .map_err(|e| {
+                RecoverError::SafetyCheck(format!(
+                    "tags-80-v2 Lean proven script rebuild failed: {e}"
+                ))
+            })?;
+            verify_rebuilt_p2wsh(&rebuilt, &public.script, &public.script_pubkey(), || {
+                v2_lock.proven_script_pubkey()
+            })
+        }
+        VaultLock::Tags87(t87_lock) => {
+            let public = t87_lock.public();
+            let rebuilt = proven::tags_87_script(
+                &public.coms,
+                &public.pubkey,
+                &public.layout.d,
+                public.layout.pad_bytes,
+                &public.pad_seed,
+            )
+            .map_err(|e| {
+                RecoverError::SafetyCheck(format!("tags-87 Lean proven script rebuild failed: {e}"))
+            })?;
+            verify_rebuilt_p2wsh(&rebuilt, &public.script, &public.script_pubkey(), || {
+                t87_lock.proven_script_pubkey()
+            })
+        }
+        VaultLock::TagsH256(h256_lock) => {
+            let public = h256_lock.public();
+            lygos_qsb::tags_h256::assert_zero_ripemd(&public.script).map_err(|e| {
+                RecoverError::SafetyCheck(format!("tags-h256 zero-RIPEMD check failed: {e}"))
+            })?;
+            let rebuilt = proven::tags_h256_script(
+                &public.coms,
+                &public.pubkey,
+                &public.layout.d,
+                public.layout.pad_bytes,
+                &public.pad_seed,
+            )
+            .map_err(|e| {
+                RecoverError::SafetyCheck(format!(
+                    "tags-h256 Lean proven script rebuild failed: {e}"
+                ))
+            })?;
+            lygos_qsb::tags_h256::assert_zero_ripemd(&rebuilt).map_err(|e| {
+                RecoverError::SafetyCheck(format!(
+                    "tags-h256 rebuilt script zero-RIPEMD check failed: {e}"
+                ))
+            })?;
+            verify_rebuilt_p2wsh(&rebuilt, &public.script, &public.script_pubkey(), || {
+                h256_lock.proven_script_pubkey()
+            })
+        }
     }
+}
+
+fn verify_rebuilt_p2wsh<F>(
+    rebuilt: &[u8],
+    derived_script: &[u8],
+    derived_spk: &[u8],
+    secret_proven_spk: F,
+) -> Result<bool>
+where
+    F: FnOnce() -> std::result::Result<[u8; 34], lygos_qsb::QsbError>,
+{
+    if rebuilt != derived_script {
+        return Err(RecoverError::SafetyCheck(
+            "derived witnessScript does not match Lean-proven script bytes".to_owned(),
+        ));
+    }
+    let proven_spk = proven::p2wsh(rebuilt);
+    if proven_spk.as_slice() != derived_spk {
+        return Err(RecoverError::SafetyCheck(
+            "derived P2WSH scriptPubKey does not match Lean-proven scriptPubKey".to_owned(),
+        ));
+    }
+    let secret_spk = secret_proven_spk().map_err(|e| {
+        RecoverError::SafetyCheck(format!(
+            "lock secret proven_script_pubkey check failed: {e}"
+        ))
+    })?;
+    if secret_spk != proven_spk {
+        return Err(RecoverError::SafetyCheck(
+            "lock secrets proven_script_pubkey diverges from public proven_script_pubkey"
+                .to_owned(),
+        ));
+    }
+    Ok(true)
 }
 
 /// Public fields extracted from a derived [`VaultLock`] after verifying any Lean certificate.
@@ -636,18 +709,24 @@ pub fn lock_public_fields(lock: &VaultLock, network: Network) -> Result<LockPubl
     let script_pubkey_bytes = lock.script_pubkey();
     let script_hash = lock.script_hash();
 
-    let (address, script_bytes_len) = match lock {
-        VaultLock::Pins(pins_lock) => {
-            let script = Script::from_bytes(&script_pubkey_bytes);
-            let addr = Address::from_script(script, network.address_network()).map_err(|e| {
-                RecoverError::SafetyCheck(format!(
-                    "failed to encode SegWit P2WSH address for {}: {e}",
-                    network.label()
-                ))
-            })?;
-            (Some(addr.to_string()), pins_lock.public().script.len())
-        }
-        VaultLock::Legacy(legacy_lock) => (None, legacy_lock.public().script.len()),
+    let (is_segwit, script_bytes_len) = match lock {
+        VaultLock::Legacy(l) => (false, l.public().script.len()),
+        VaultLock::Pins(l) => (true, l.public().script.len()),
+        VaultLock::TagsV2(l) => (true, l.public().script.len()),
+        VaultLock::Tags87(l) => (true, l.public().script.len()),
+        VaultLock::TagsH256(l) => (true, l.public().script.len()),
+    };
+    let address = if is_segwit {
+        let script = Script::from_bytes(&script_pubkey_bytes);
+        let addr = Address::from_script(script, network.address_network()).map_err(|e| {
+            RecoverError::SafetyCheck(format!(
+                "failed to encode SegWit P2WSH address for {}: {e}",
+                network.label()
+            ))
+        })?;
+        Some(addr.to_string())
+    } else {
+        None
     };
 
     Ok((
