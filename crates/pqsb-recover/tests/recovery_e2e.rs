@@ -67,7 +67,7 @@ fn derivation_matches_pqsb_v1_vectors_and_lean_certs() {
         want_lean: bool,
     }
 
-    // Pinned frozen derivation vectors across all 8 production lock kinds (matching `LygosLabs/lygos-qsb` v0.3.1).
+    // Pinned frozen derivation vectors across all 8 production lock kinds (matching `LygosLabs/lygos-qsb` v0.4.0).
     let frozen_cases: &[FrozenCase] = &[
         FrozenCase {
             kind: LockKind::Legacy124,
@@ -196,9 +196,9 @@ fn derivation_matches_pqsb_v1_vectors_and_lean_certs() {
             seed_hex: SEED_0,
             want_slip21: SLIP21_0,
             want_label: "pqsb/mainnet/tags-87-h256/87/v1/vault/0",
-            want_spk: Some("0020182547c65ac68dfe033f040effdda84127b139b011f271eefa0d9bdebdb1bdeb"),
+            want_spk: Some("0020cdf9ffbb9f1a9f53a5d82ab326f351bd343f31bc2194184fe871453183d6bcbc"),
             want_script_bytes: 3_111,
-            want_hash: "ea5a3b87ad2d21444bc3f3c29ca3224d09290cea7bdb252fe2a133589bbecc14",
+            want_hash: "96c259767a1230eb2cdb2438e9d61efd6b3500283c84423c64aa8ee37df71fe4",
             want_lean: true,
         },
     ];

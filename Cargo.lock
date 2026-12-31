@@ -757,8 +757,8 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "lygos-qsb"
-version = "0.3.1"
-source = "git+https://github.com/LygosLabs/lygos-qsb?tag=v0.3.1#7adf9cd5b92c24a4cb35122a204cfb20ef0102d7"
+version = "0.4.0"
+source = "git+https://github.com/LygosLabs/lygos-qsb?tag=v0.4.0#0a5442a313afa0e19fc2f4c321e8250cdf47d7a2"
 dependencies = [
  "bitcoin",
  "getrandom 0.2.17",
@@ -853,7 +853,7 @@ dependencies = [
 
 [[package]]
 name = "pqsb-recover"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "base64 0.22.1",
  "bip39",
@@ -942,7 +942,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

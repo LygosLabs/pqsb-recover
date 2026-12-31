@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -39,6 +40,9 @@ namespace {
 using Clock = std::chrono::steady_clock;
 constexpr uint32_t version = 7;
 constexpr uint32_t group = 64;
+constexpr uint32_t dual52Stride = 32;
+constexpr uint64_t maxDispatchTries = 67'108'864ull;
+constexpr size_t maxSpecPipelines = 32;
 constexpr uint32_t modes = 6; // Mode 0 is the startup probe.
 constexpr uint32_t shader[] =
 #include "search.inc"
@@ -46,6 +50,12 @@ constexpr uint32_t shader[] =
 struct Dispatch {
     uint32_t low, high, count, capacity;
 };
+
+uint32_t readU32(const uint8_t* p, size_t wordIdx) {
+    uint32_t v = 0;
+    std::memcpy(&v, p + wordIdx * 4, sizeof(v));
+    return v;
+}
 
 void writeError(char* err, size_t err_len, const char* msg) {
     if (!err || err_len == 0) return;
@@ -267,15 +277,23 @@ struct Buffers {
         fn.getBufferMemoryRequirements(device, buffer, &req);
         VkPhysicalDeviceMemoryProperties memoryTypes{};
         inst.getPhysicalDeviceMemoryProperties(gpu, &memoryTypes);
-        constexpr auto flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        constexpr VkMemoryPropertyFlags preferredFlags[] = {
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        };
         const uint32_t memTypeCount = std::min<uint32_t>(memoryTypes.memoryTypeCount, VK_MAX_MEMORY_TYPES);
-        for (uint32_t i = 0; i < memTypeCount; ++i) {
-            if (!(req.memoryTypeBits & (1u << i)) || (memoryTypes.memoryTypes[i].propertyFlags & flags) != flags)
-                continue;
-            VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-            alloc.allocationSize = req.size;
-            alloc.memoryTypeIndex = i;
-            if (fn.allocateMemory(device, &alloc, nullptr, &memory) == VK_SUCCESS) break;
+        for (VkMemoryPropertyFlags want : preferredFlags) {
+            for (uint32_t i = 0; i < memTypeCount; ++i) {
+                if (!(req.memoryTypeBits & (1u << i)) ||
+                    (memoryTypes.memoryTypes[i].propertyFlags & want) != want)
+                    continue;
+                VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+                alloc.allocationSize = req.size;
+                alloc.memoryTypeIndex = i;
+                if (fn.allocateMemory(device, &alloc, nullptr, &memory) == VK_SUCCESS) break;
+            }
+            if (memory) break;
         }
         if (!memory || fn.bindBufferMemory(device, buffer, memory, 0) != VK_SUCCESS) return false;
         void* data = nullptr;
@@ -363,6 +381,28 @@ int devicePriority(VkPhysicalDeviceType type) {
 }
 
 struct Engine : std::enable_shared_from_this<Engine> {
+    struct PipelineKey {
+        uint32_t mode;
+        uint32_t spec;
+        uint32_t o0;
+        uint32_t o1;
+        uint32_t topo;
+        uint32_t dual52;
+        uint32_t localX;
+        uint32_t stride;
+        uint32_t shmMode;
+
+        bool operator==(const PipelineKey& o) const {
+            return mode == o.mode && spec == o.spec && o0 == o.o0 && o1 == o.o1 &&
+                   topo == o.topo && dual52 == o.dual52 && localX == o.localX &&
+                   stride == o.stride && shmMode == o.shmMode;
+        }
+    };
+    struct CachedPipeline {
+        PipelineKey key;
+        VkPipeline pipeline;
+    };
+
     InstanceFns inst{};
     DeviceFns dev{};
     VkInstance instance{};
@@ -375,10 +415,13 @@ struct Engine : std::enable_shared_from_this<Engine> {
     VkPipelineLayout pipelineLayout{};
     VkShaderModule module{};
     VkPipeline pipelines[modes]{};
+    std::vector<CachedPipeline> specPipelines;
     VkCommandPool commands{};
     VkCommandBuffer cmd{};
     VkFence fence{};
-    uint32_t maxWorkGroups{65535u};
+    uint32_t maxWorkGroupCountX{65535u};
+    uint32_t dual52LocalX{64u};
+    uint32_t maxSharedMemory{0u};
     char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE]{};
 
     // A pause increments the generation so even a rapid resume stops the old scan.
@@ -389,13 +432,17 @@ struct Engine : std::enable_shared_from_this<Engine> {
     std::mutex busy;
     // A dispatch is budgeted at 50 ms at most. One this late is a hung driver.
     std::atomic_uint64_t patience{5'000'000'000};
-    double perMs[modes]{};
+    // Index `modes` tracks the Mode 5 Dual-52 compaction rate separately from generic Mode 5.
+    double perMs[modes + 1]{};
 
     ~Engine() {
         if (device) {
             if (dev.destroyFence && fence) dev.destroyFence(device, fence, nullptr);
             if (dev.destroyCommandPool && commands) dev.destroyCommandPool(device, commands, nullptr);
             if (dev.destroyPipeline) {
+                for (auto& entry : specPipelines) {
+                    if (entry.pipeline) dev.destroyPipeline(device, entry.pipeline, nullptr);
+                }
                 for (auto pipeline : pipelines) {
                     if (pipeline) dev.destroyPipeline(device, pipeline, nullptr);
                 }
@@ -537,8 +584,12 @@ struct Engine : std::enable_shared_from_this<Engine> {
                 dev.getDeviceQueue(device, family, 0, &queue);
                 std::memcpy(name, cand.props.deviceName, sizeof(name));
                 name[sizeof(name) - 1] = '\0';
-                maxWorkGroups = std::min<uint32_t>(cand.props.limits.maxComputeWorkGroupCount[0], 65535u);
-                if (maxWorkGroups == 0) maxWorkGroups = 1;
+                maxWorkGroupCountX = std::max<uint32_t>(1u, cand.props.limits.maxComputeWorkGroupCount[0]);
+                dual52LocalX = (cand.props.limits.maxComputeWorkGroupInvocations >= 128u &&
+                                cand.props.limits.maxComputeWorkGroupSize[0] >= 128u)
+                    ? 128u
+                    : 64u;
+                maxSharedMemory = cand.props.limits.maxComputeSharedMemorySize;
                 return true;
             }
         }
@@ -601,9 +652,120 @@ struct Engine : std::enable_shared_from_this<Engine> {
         return dev.createComputePipelines(device, VK_NULL_HANDLE, 1, &compute, nullptr, &pipelines[mode]) == VK_SUCCESS;
     }
 
+    bool buildSpecialized(const PipelineKey& key, VkPipeline& outPipeline) {
+        struct SpecData {
+            uint32_t mode;
+            uint32_t spec;
+            uint32_t o0;
+            uint32_t topo;
+            uint32_t o1;
+            uint32_t localX;
+            uint32_t dual52;
+            uint32_t stride;
+            uint32_t shmMode;
+        };
+        const SpecData data{
+            key.mode, key.spec, key.o0, key.topo, key.o1,
+            key.localX, key.dual52, key.stride, key.shmMode,
+        };
+        const VkSpecializationMapEntry entries[] = {
+            {0u,  static_cast<uint32_t>(offsetof(SpecData, mode)),    sizeof(uint32_t)},
+            {1u,  static_cast<uint32_t>(offsetof(SpecData, spec)),    sizeof(uint32_t)},
+            {2u,  static_cast<uint32_t>(offsetof(SpecData, o0)),      sizeof(uint32_t)},
+            {3u,  static_cast<uint32_t>(offsetof(SpecData, topo)),    sizeof(uint32_t)},
+            {12u, static_cast<uint32_t>(offsetof(SpecData, o1)),      sizeof(uint32_t)},
+            {13u, static_cast<uint32_t>(offsetof(SpecData, localX)),  sizeof(uint32_t)},
+            {14u, static_cast<uint32_t>(offsetof(SpecData, dual52)),  sizeof(uint32_t)},
+            {15u, static_cast<uint32_t>(offsetof(SpecData, stride)),  sizeof(uint32_t)},
+            {16u, static_cast<uint32_t>(offsetof(SpecData, shmMode)), sizeof(uint32_t)},
+        };
+        const VkSpecializationInfo specialization{
+            static_cast<uint32_t>(sizeof(entries) / sizeof(entries[0])),
+            entries,
+            sizeof(data),
+            &data,
+        };
+        VkComputePipelineCreateInfo compute{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        compute.layout = pipelineLayout;
+        compute.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        compute.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        compute.stage.pName = "main";
+        compute.stage.module = module;
+        compute.stage.pSpecializationInfo = &specialization;
+        return dev.createComputePipelines(device, VK_NULL_HANDLE, 1, &compute, nullptr, &outPipeline) == VK_SUCCESS;
+    }
+
+    // Must be called under `busy` lock with zero dispatches in flight.
+    VkPipeline getSpecializedPipeline(const PipelineKey& key) {
+        for (size_t i = 0; i < specPipelines.size(); ++i) {
+            if (specPipelines[i].key == key) {
+                if (i + 1 < specPipelines.size()) {
+                    const CachedPipeline hit = specPipelines[i];
+                    specPipelines.erase(specPipelines.begin() + static_cast<std::ptrdiff_t>(i));
+                    specPipelines.push_back(hit);
+                }
+                return specPipelines.back().pipeline;
+            }
+        }
+        VkPipeline compiled = VK_NULL_HANDLE;
+        if (!buildSpecialized(key, compiled)) return VK_NULL_HANDLE;
+        if (specPipelines.size() >= maxSpecPipelines) {
+            if (specPipelines.front().pipeline) {
+                dev.destroyPipeline(device, specPipelines.front().pipeline, nullptr);
+            }
+            specPipelines.erase(specPipelines.begin());
+        }
+        specPipelines.push_back(CachedPipeline{key, compiled});
+        return compiled;
+    }
+
+    bool detectDual52(const LqsbScanRequest& r, PipelineKey& outKey) const {
+        constexpr size_t DESC_AT = 48;
+        constexpr size_t DESC_LEN = 16;
+        if (r.mode != 5u || maxSharedMemory < 2048u) return false;
+        const size_t tableWords = r.table_len / 4;
+        const size_t jobWords = r.job_len / 4;
+        if (tableWords < DESC_AT || jobWords == 0) return false;
+        const uint32_t topo = readU32(r.table, 13);
+        const uint32_t h = readU32(r.table, 17);
+        const uint32_t orderOff = readU32(r.table, 18);
+        if (topo > 1u || h == 0u || (orderOff & 3u) != 0u) return false;
+        const size_t orderW = static_cast<size_t>(orderOff >> 2);
+        if (orderW >= jobWords) return false;
+        const uint32_t o0 = readU32(r.job, orderW);
+        if (o0 >= h) return false;
+        uint32_t o1 = 0xffffffffu;
+        if (h >= 2u && orderW + 1 < jobWords) {
+            const uint32_t candO1 = readU32(r.job, orderW + 1);
+            if (candO1 < h) o1 = candO1;
+        }
+        const uint64_t maxDescs = static_cast<uint64_t>((tableWords - DESC_AT) / DESC_LEN);
+        const uint64_t d1Idx = 1ULL + static_cast<uint64_t>(o0);
+        const uint64_t z0Desc = (topo == 1u) ? (1ULL + static_cast<uint64_t>(h))
+                                             : (2ULL + static_cast<uint64_t>(o0));
+        if (d1Idx >= maxDescs || z0Desc >= maxDescs) return false;
+        const size_t d1 = DESC_AT + DESC_LEN * static_cast<size_t>(d1Idx);
+        const size_t d2 = DESC_AT + DESC_LEN * static_cast<size_t>(z0Desc);
+        auto isDual52Desc = [&](size_t d) -> bool {
+            const uint32_t midW = readU32(r.table, d + 0);
+            const uint32_t nb = readU32(r.table, d + 1);
+            const uint32_t q = readU32(r.table, d + 2);
+            const uint32_t rem = readU32(r.table, d + 3);
+            const uint32_t spill = readU32(r.table, d + 4);
+            const uint32_t wordsW = readU32(r.table, d + 5);
+            return nb == 1u && q == 11u && rem == 0u && spill == 0u &&
+                   static_cast<uint64_t>(midW) + 8ULL <= static_cast<uint64_t>(tableWords) &&
+                   static_cast<uint64_t>(wordsW) + 16ULL <= static_cast<uint64_t>(tableWords);
+        };
+        if (!isDual52Desc(d1) || !isDual52Desc(d2)) return false;
+        outKey = PipelineKey{5u, 1u, o0, o1, topo, 1u, dual52LocalX, dual52Stride, 0u};
+        return true;
+    }
+
     // Only a worker ever waits for GPU work. At most one dispatch is in flight. The driver
     // owns the buffers until its fence signals, so an unfinished dispatch takes them along.
-    bool dispatch(std::unique_ptr<Buffers>& buffers, VkPipeline pipeline, const Dispatch& args) {
+    bool dispatch(std::unique_ptr<Buffers>& buffers, VkPipeline pipeline, const Dispatch& args,
+                  uint32_t triesPerGroup) {
         VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         if (dev.resetCommandPool(device, commands, 0) != VK_SUCCESS ||
@@ -612,7 +774,9 @@ struct Engine : std::enable_shared_from_this<Engine> {
         dev.cmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
         dev.cmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &set, 0, nullptr);
         dev.cmdPushConstants(cmd, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(args), &args);
-        dev.cmdDispatch(cmd, (args.count + group - 1) / group, 1, 1);
+        const uint32_t groups = static_cast<uint32_t>(
+            (static_cast<uint64_t>(args.count) + triesPerGroup - 1u) / triesPerGroup);
+        dev.cmdDispatch(cmd, groups, 1, 1);
         VkMemoryBarrier read{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         read.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
         read.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
@@ -658,7 +822,7 @@ struct Engine : std::enable_shared_from_this<Engine> {
         if (!b->create(inst, gpu, set, 32, 4, 4)) return false;
         std::memset(b->mapped, 0, b->size);
         // Mode zero runs a known-answer check and returns the shader's table version.
-        return build(0) && dispatch(b, pipelines[0], {0, 0, 1, 0}) &&
+        return build(0) && dispatch(b, pipelines[0], {0, 0, 1, 0}, group) &&
             *reinterpret_cast<uint32_t*>(b->at(2)) == version;
     }
 
@@ -693,6 +857,18 @@ struct Engine : std::enable_shared_from_this<Engine> {
             header[10] != r.per_thread || !r.mode || r.mode >= modes || !pipelines[r.mode] ||
             (r.mode == 3 && (header[9] < 3 || header[9] > 5))) return out.status;
 
+        VkPipeline pipeline = pipelines[r.mode];
+        uint32_t triesPerGroup = group;
+        bool dual52 = false;
+        PipelineKey specKey{};
+        if (detectDual52(r, specKey)) {
+            if (VkPipeline specialized = getSpecializedPipeline(specKey)) {
+                pipeline = specialized;
+                triesPerGroup = specKey.localX * specKey.stride;
+                dual52 = true;
+            }
+        }
+
         // Rust's capacity spans many dispatches. Only one batch of hits lives on the GPU.
         const size_t slots = std::min<size_t>(r.hits_cap, 4096);
         std::unique_ptr<Buffers> b(new (std::nothrow) Buffers(device, dev));
@@ -703,18 +879,27 @@ struct Engine : std::enable_shared_from_this<Engine> {
         std::memset(b->at(0) + r.job_len, 0, static_cast<size_t>(b->ranges[0].range) - r.job_len);
         std::memcpy(b->at(1), r.table, r.table_len);
         auto* found = reinterpret_cast<uint32_t*>(b->at(2));
-        auto& rate = perMs[r.mode];
-        const double maxTries = static_cast<double>(group) * static_cast<double>(maxWorkGroups);
+        auto& rate = perMs[dual52 ? modes : r.mode];
+        const uint64_t hwCap = static_cast<uint64_t>(maxWorkGroupCountX) * static_cast<uint64_t>(triesPerGroup);
+        const uint64_t maxTriesU64 = std::min<uint64_t>(maxDispatchTries, hwCap);
+        const uint64_t alignedMaxTries = std::max<uint64_t>(
+            triesPerGroup, (maxTriesU64 / triesPerGroup) * triesPerGroup);
+        const uint64_t initialTries = std::min<uint64_t>(dual52 ? (1ull << 18) : 4096ull, alignedMaxTries);
         while (out.next < r.to) {
             if (stop()) return out.status = LQSB_STOPPED;
             const bool hot = thermal >= 2;
             const double ms = (signing ? 50.0 : 20.0) / (hot ? 4 : 1);
-            // The first dispatch measures the GPU, then grow gradually while staying within
-            // the device's workgroup limit (capped at Vulkan's guaranteed 65,535 workgroups).
-            const auto target = rate > 0
-                ? std::clamp(rate * ms, static_cast<double>(group), maxTries)
-                : std::min(4096.0, maxTries);
-            const auto n = static_cast<uint32_t>(std::min<uint64_t>(r.to - out.next, static_cast<uint64_t>(target)));
+            // The first dispatch measures the GPU, then size subsequent dispatches to the time
+            // budget up to 67.1M tries (bounded by maxComputeWorkGroupCount[0] * local_x * stride).
+            uint64_t targetU64 = initialTries;
+            if (rate > 0.0) {
+                const double raw = std::clamp(
+                    rate * ms, static_cast<double>(triesPerGroup), static_cast<double>(alignedMaxTries));
+                targetU64 = static_cast<uint64_t>(raw);
+                targetU64 = ((targetU64 + triesPerGroup - 1u) / triesPerGroup) * triesPerGroup;
+                if (targetU64 > alignedMaxTries) targetU64 = alignedMaxTries;
+            }
+            const auto n = static_cast<uint32_t>(std::min<uint64_t>(r.to - out.next, targetU64));
             const auto capacity = static_cast<uint32_t>(std::min<size_t>(slots, r.hits_cap - static_cast<size_t>(out.n_hits)));
             *found = 0;
             const auto start = Clock::now();
@@ -724,14 +909,14 @@ struct Engine : std::enable_shared_from_this<Engine> {
                 n,
                 capacity,
             };
-            if (!dispatch(b, pipelines[r.mode], args)) return fail();
+            if (!dispatch(b, pipeline, args, triesPerGroup)) return fail();
             const auto elapsed = Clock::now() - start;
             // A short tail measures submission overhead. Learn only from full dispatches,
             // and limit how much a single slow or fast sample can change the next budget.
-            if (n == static_cast<uint32_t>(target)) {
+            if (static_cast<uint64_t>(n) == targetU64) {
                 const auto took = std::chrono::duration<double, std::milli>(elapsed).count();
-                const double previous = target / ms;
-                rate = std::clamp(n / std::max(0.001, took), previous / 2, previous * 2);
+                const double measured = static_cast<double>(n) / std::max(0.05, took);
+                rate = rate > 0.0 ? std::clamp(measured, rate * 0.5, rate * 2.0) : measured;
             }
             if (*found > capacity) {
                 out.cpu_to = out.next + n;

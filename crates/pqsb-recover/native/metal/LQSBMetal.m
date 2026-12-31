@@ -32,10 +32,13 @@
 #define SLOTS 2
 #define MIN_TRIES (1u << 12)
 #define MAX_TRIES (1u << 26)
-/* Kernel + host dispatch ABI version (table layout, dual device/constant bindings, function constants 0..14,
+/* Kernel + host dispatch ABI version (table layout, dual device/constant bindings, function constants 0..15,
  * Args.stride nonces per thread, and progress(control, tries, hits)). Checked at probe, registration, and scan.
- * 5: modes 4 and 5; 6: tightened mode 5 descriptors; 7: 18-bit filter, 512-bucket index, star topology. */
+ * 5: modes 4 and 5; 6: tightened mode 5 descriptors; 7: 18-bit filter, 512-bucket index, star topology,
+ * Dual-52 outermost-scope threadgroup compaction kernel (`lqsb_pins_epoch_dual52`). */
 #define LQSB_KERNEL_ABI_VERSION 7u
+#define DUAL52_STRIDE 32u
+#define MAX_CACHED_PIPES 64u
 
 static uint32_t engine_probe_scan(void *ctx, const LqsbScanRequest *req, LqsbScanResult *out);
 
@@ -70,6 +73,33 @@ static uint32_t job_word(const LqsbScanRequest *req, size_t i) {
     uint32_t v;
     memcpy(&v, req->job + 4 * i, 4);
     return v;
+}
+
+static BOOL is_dual52_mode5(const LqsbScanRequest *req) {
+    const size_t DESC_AT = 48, DESC_LEN = 16;
+    const size_t table_words = req->table_len / 4;
+    if (table_words < DESC_AT || req->job_len < 4) return NO;
+    uint32_t topo = table_word(req, 13);
+    uint32_t h = table_word(req, 17);
+    size_t order_off = (size_t)table_word(req, 18);
+    if (topo > 1u || h == 0u || (order_off & 3u) != 0u || order_off > req->job_len - 4) return NO;
+    uint32_t o0 = job_word(req, order_off >> 2);
+    if (o0 >= h) return NO;
+    size_t max_descs = (table_words - DESC_AT) / DESC_LEN;
+    size_t z0_desc = (topo == 1u) ? (1u + (size_t)h) : (2u + (size_t)o0);
+    if (1u + (size_t)o0 >= max_descs || z0_desc >= max_descs) return NO;
+    size_t d1 = DESC_AT + DESC_LEN * (1u + (size_t)o0);
+    size_t d2 = DESC_AT + DESC_LEN * z0_desc;
+    uint32_t mid1 = table_word(req, d1 + 0), nb1 = table_word(req, d1 + 1),
+             q1 = table_word(req, d1 + 2), r1 = table_word(req, d1 + 3),
+             s1 = table_word(req, d1 + 4), w1 = table_word(req, d1 + 5);
+    uint32_t mid2 = table_word(req, d2 + 0), nb2 = table_word(req, d2 + 1),
+             q2 = table_word(req, d2 + 2), r2 = table_word(req, d2 + 3),
+             s2 = table_word(req, d2 + 4), w2 = table_word(req, d2 + 5);
+    return q1 == 11u && r1 == 0u && s1 == 0u && nb1 == 1u &&
+           (size_t)mid1 + 8u <= table_words && (size_t)w1 + 16u <= table_words &&
+           q2 == 11u && r2 == 0u && s2 == 0u && nb2 == 1u &&
+           (size_t)mid2 + 8u <= table_words && (size_t)w2 + 16u <= table_words;
 }
 
 static void say(char *err, size_t err_len, NSString *why) {
@@ -204,7 +234,7 @@ typedef struct {
 /* Build or fetch a function-constant-specialized pipeline for this job's template layout. */
 - (id<MTLComputePipelineState>)pipeForRequest:(const LqsbScanRequest *)req mode:(uint32_t)mode name:(NSString *)name {
     bool spec = false;
-    uint32_t o0 = 0, q0 = 0, r0 = 0, s0 = 0, nb0 = 0;
+    uint32_t o0 = 0, o1 = 0xffffffffu, q0 = 0, r0 = 0, s0 = 0, nb0 = 0;
     uint32_t q1 = 0, r1 = 0, s1 = 0, nb1 = 0;
     uint32_t q2 = 0, r2 = 0, s2 = 0, nb2 = 0;
     uint32_t npost = 0;
@@ -220,6 +250,10 @@ typedef struct {
             if (topo <= 1u && h > 0 && (order_off & 3u) == 0 && req->job_len >= 4 && order_off <= req->job_len - 4) {
                 o0 = job_word(req, order_off >> 2);
                 if (o0 < h) {
+                    if (h >= 2u && req->job_len >= 8 && order_off <= req->job_len - 8) {
+                        uint32_t cand_o1 = job_word(req, (order_off >> 2) + 1);
+                        if (cand_o1 < h) o1 = cand_o1;
+                    }
                     size_t z0_desc = (topo == 1u) ? (1u + (size_t)h) : (2u + (size_t)o0);
                     size_t d0 = DESC_AT;
                     size_t d1 = DESC_AT + DESC_LEN * (1 + (size_t)o0);
@@ -236,8 +270,8 @@ typedef struct {
                             q1 < 16 && r1 < 4 && s1 <= 1 && nb1 >= 1 + s1 && nb1 <= 16 &&
                             q2 < 16 && r2 < 4 && s2 <= 1 && nb2 >= 1 + s2 && nb2 <= 16) {
                             spec = true;
-                            key = [NSString stringWithFormat:@"%@:%u:%u:%u,%u,%u,%u:%u,%u,%u,%u:%u,%u,%u,%u",
-                                                             name, topo, o0, nb0, q0, r0, s0, nb1, q1, r1, s1, nb2, q2, r2, s2];
+                            key = [NSString stringWithFormat:@"%@:%u:%u:%u:%u,%u,%u,%u:%u,%u,%u,%u:%u,%u,%u,%u",
+                                                             name, topo, o0, o1, nb0, q0, r0, s0, nb1, q1, r1, s1, nb2, q2, r2, s2];
                         }
                     }
                 }
@@ -286,11 +320,15 @@ typedef struct {
         [fc setConstantValue:&s2    type:MTLDataTypeUInt atIndex:12];
         [fc setConstantValue:&nb2   type:MTLDataTypeUInt atIndex:13];
         [fc setConstantValue:&npost type:MTLDataTypeUInt atIndex:14];
+        [fc setConstantValue:&o1    type:MTLDataTypeUInt atIndex:15];
         NSError *err = nil;
         id<MTLFunction> fn = [_lib newFunctionWithName:name constantValues:fc error:&err];
         if (!fn) return nil;
         ps = [_dev newComputePipelineStateWithFunction:fn error:&err];
-        if (ps) _pipes[key] = ps;
+        if (ps) {
+            if (_pipes.count >= MAX_CACHED_PIPES) [_pipes removeAllObjects];
+            _pipes[key] = ps;
+        }
         return ps;
     }
 }
@@ -380,11 +418,12 @@ typedef struct {
           run:(uint32_t)run
        stride:(uint32_t)stride
           cap:(uint32_t)cap
-        group:(NSUInteger)group {
+        group:(NSUInteger)group
+uniformGroups:(BOOL)uniformGroups {
     *(uint32_t *)s.cnt.contents = 0;
     Args a = {base, count, run, cap, stride};
     uint32_t eff = stride > 0 ? stride : run;
-    NSUInteger threads = ((uint64_t)count + eff - 1) / eff;
+    NSUInteger threads = (NSUInteger)(((uint64_t)count + eff - 1) / eff);
     s.base = base;
     s.count = count;
     s.cb = FAULT(LQSB_FAULT_COMMAND, s.nth) ? nil : [_queue commandBufferWithUnretainedReferences];
@@ -403,7 +442,14 @@ typedef struct {
     [e setBuffer:s.hits offset:0 atIndex:4];
     [e setBuffer:job offset:0 atIndex:5];
     [e setBuffer:table offset:0 atIndex:6];
-    [e dispatchThreads:MTLSizeMake(threads, 1, 1) threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
+    if (uniformGroups) {
+        /* Full uniform threadgroups guarantee safe threadgroup_barrier convergence across all Metal GPUs. */
+        NSUInteger groups = (threads + group - 1) / group;
+        if (groups == 0) groups = 1;
+        [e dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
+    } else {
+        [e dispatchThreads:MTLSizeMake(threads, 1, 1) threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
+    }
     [e endEncoding];
     s.epoch = atomic_load(&_epoch);
     [s.cb commit];
@@ -452,14 +498,20 @@ typedef struct {
     }
     uint32_t mode = table_word(req, 3), picks = table_word(req, 9), run = table_word(req, 10);
     if (mode != req->mode || run == 0 || run != req->per_thread) return LQSB_UNAVAILABLE;
+    BOOL dual52 = (mode == 5u) && is_dual52_mode5(req);
     NSString *name = mode == 1   ? @"lqsb_pins"
                      : mode == 2 ? @"lqsb_legacy_nonce"
                      : mode == 4 ? @"lqsb_pins_aligned"
-                     : mode == 5 ? @"lqsb_pins_epoch"
+                     : mode == 5 ? (dual52 ? @"lqsb_pins_epoch_dual52" : @"lqsb_pins_epoch")
                      : mode == 3 ? [NSString stringWithFormat:@"lqsb_subset_%u", picks]
                                  : nil;
     if (!name) return LQSB_UNAVAILABLE;
     id<MTLComputePipelineState> ps = [self pipeForRequest:req mode:mode name:name];
+    if (!ps && dual52) {
+        dual52 = NO;
+        name = @"lqsb_pins_epoch";
+        ps = [self pipeForRequest:req mode:mode name:name];
+    }
     if (!ps) return LQSB_UNAVAILABLE;
 
     /* This scan's settings, fixed for its whole length. Nonce kernels prefer 256 threads/group;
@@ -493,7 +545,7 @@ typedef struct {
         uint32_t status = LQSB_UNAVAILABLE;
         if (ready) {
             status = [self dispatch:req pipe:ps name:name job:job table:table slots:slots run:run cap:cap
-                              group:group rate:rate probing:probing result:out];
+                              group:group rate:rate dual52:dual52 probing:probing result:out];
         } else if (!probing) {
             os_unfair_lock_lock(&_cfg);
             _stats.failures++;
@@ -522,10 +574,12 @@ typedef struct {
                  cap:(uint32_t)cap
                group:(NSUInteger)group
                 rate:(double)rate
+              dual52:(BOOL)dual52
              probing:(BOOL)probing
               result:(LqsbScanResult *)out {
     const uint32_t mode = req->mode;
-    const uint32_t stride = (mode == 1 || mode == 2 || mode == 4 || mode == 5) ? _nonce_stride : 0u;
+    const uint32_t stride = dual52 ? DUAL52_STRIDE
+                                   : ((mode == 1 || mode == 2 || mode == 4 || mode == 5) ? _nonce_stride : 0u);
     const uint64_t quantum = (uint64_t)(stride > 0 ? stride : run) * group;
     uint64_t at = req->from, done_to = req->from, n = 0, cpu_to = 0, nth = 0;
     NSMutableArray<LQSBSlot *> *flight = [NSMutableArray array];
@@ -568,7 +622,8 @@ typedef struct {
             s.want = (uint32_t)MIN(want, (uint64_t)MAX_TRIES);
             s.nth = nth++;
             uint32_t count = (uint32_t)MIN((uint64_t)s.want, req->to - at);
-            if (![self start:s pipe:ps job:job table:table base:at count:count run:run stride:stride cap:cap group:group]) {
+            if (![self start:s pipe:ps job:job table:table base:at count:count run:run stride:stride cap:cap group:group
+                uniformGroups:dual52]) {
                 /* Nothing committed for [at, ...): what is in flight below it still counts, then the rest goes to the
                  * CPU. */
                 os_unfair_lock_lock(&_cfg);
