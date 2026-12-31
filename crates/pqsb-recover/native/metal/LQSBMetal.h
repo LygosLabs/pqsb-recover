@@ -1,13 +1,12 @@
-/* LQSBMetal.h: the Metal backend of the Quantum Vault search (docs/business-logic/quantum-vault-gpu.md).
+/* LQSBMetal.h: the Metal backend of the Quantum Vault search (`lygos-qsb`).
  *
- * The engine compiles the kernel (crates/lygos-qsb/metal/search.metal, from a metallib or from the source the Rust
- * library carries), checks that it reads the table layout Rust writes, and registers itself with Rust through
- * lqsb_gpu.h. From then on Rust's search calls it with job bytes; the engine never hands them to anyone else.
+ * The engine compiles the embedded Metal kernel from `lygos-qsb` (via `lqsb_metal_source` or an explicit metallib),
+ * checks that it reads the table layout Rust writes (including `lqsb_gpu_check` GPU-vs-CPU parity), and registers
+ * itself with Rust through lqsb_gpu.h. From then on Rust's search calls it with job bytes; the engine never hands
+ * them to anyone else.
  *
- * The app's Swift module drives the rest: lqsb_metal_probe and lqsb_metal_register once the app is in front,
- * lqsb_metal_drain when it is about to leave the foreground (iOS refuses GPU work from the background),
- * lqsb_metal_pause(e, 0) when it is back, lqsb_metal_set_thermal on every thermal state change. The macOS harness
- * (tools/lygos-qsb-metal) calls the same functions.
+ * Host callers drive the rest: lqsb_metal_probe and lqsb_metal_register once active, lqsb_metal_drain when leaving
+ * the foreground or shutting down, lqsb_metal_pause(e, 0) on resume, and lqsb_metal_set_thermal on thermal updates.
  *
  * Every function is safe to call from any thread while the engine lives; scans may overlap. */
 #ifndef LQSB_METAL_H

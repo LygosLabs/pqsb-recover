@@ -37,7 +37,7 @@
 
 namespace {
 using Clock = std::chrono::steady_clock;
-constexpr uint32_t version = 5;
+constexpr uint32_t version = 7;
 constexpr uint32_t group = 64;
 constexpr uint32_t modes = 6; // Mode 0 is the startup probe.
 constexpr uint32_t shader[] =

@@ -1,5 +1,5 @@
-/* lqsb_gpu.h: the C ABI between lygos-qsb (Rust, inside the app's wallet library) and a GPU backend linked beside it.
- * Mirrors crates/lygos-qsb/src/gpu/ffi.rs field for field; docs/business-logic/quantum-vault-gpu.md has the design.
+/* lqsb_gpu.h: the C ABI between lygos-qsb (Rust) and a GPU backend linked beside it.
+ * Mirrors `lygos_qsb::gpu::ffi` field for field.
  *
  * The backend registers once from native code (lqsb_gpu_register). Rust's search then calls `scan` on its own
  * thread with the job bytes, the GPU table and a buffer for hit records: Rust's memory, valid for the call only.

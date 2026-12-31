@@ -34,8 +34,10 @@
 #define MAX_TRIES (1u << 26)
 /* Kernel + host dispatch ABI version (table layout, dual device/constant bindings, function constants 0..14,
  * Args.stride nonces per thread, and progress(control, tries, hits)). Checked at probe, registration, and scan.
- * 5 added the dev spend modes' kernels: modes 4 and 5 run like mode 1. */
-#define LQSB_KERNEL_ABI_VERSION 5u
+ * 5: modes 4 and 5; 6: tightened mode 5 descriptors; 7: 18-bit filter, 512-bucket index, star topology. */
+#define LQSB_KERNEL_ABI_VERSION 7u
+
+static uint32_t engine_probe_scan(void *ctx, const LqsbScanRequest *req, LqsbScanResult *out);
 
 struct LqsbMetal {
     void *engine; /* the LQSBMetalEngine, retained */
@@ -209,18 +211,21 @@ typedef struct {
     NSString *key = name;
 
     const size_t DESC_AT = 48, DESC_LEN = 16;
-    /* Modes 4 and 5 (the dev spend modes) lay out their descriptors as mode 1 does. */
+    /* Modes 4 and 5 lay out their descriptors as mode 1 does; topology 1 (star) pairs against hub 1 + h. */
     if (mode == 1 || mode == 4 || mode == 5) {
         if (req->table_len >= 4 * 19) {
+            uint32_t topo = table_word(req, 13);
             uint32_t h = table_word(req, 17);
             size_t order_off = (size_t)table_word(req, 18);
-            if (h > 0 && (order_off & 3u) == 0 && req->job_len >= 4 && order_off <= req->job_len - 4) {
+            if (topo <= 1u && h > 0 && (order_off & 3u) == 0 && req->job_len >= 4 && order_off <= req->job_len - 4) {
                 o0 = job_word(req, order_off >> 2);
                 if (o0 < h) {
+                    size_t z0_desc = (topo == 1u) ? (1u + (size_t)h) : (2u + (size_t)o0);
                     size_t d0 = DESC_AT;
                     size_t d1 = DESC_AT + DESC_LEN * (1 + (size_t)o0);
-                    size_t d2 = DESC_AT + DESC_LEN * (2 + (size_t)o0);
-                    if (d2 + DESC_LEN <= req->table_len / 4) {
+                    size_t d2 = DESC_AT + DESC_LEN * z0_desc;
+                    size_t dmax = d2 > d1 ? d2 : d1;
+                    if (dmax + DESC_LEN <= req->table_len / 4) {
                         nb0 = table_word(req, d0 + 1); q0 = table_word(req, d0 + 2);
                         r0  = table_word(req, d0 + 3); s0 = table_word(req, d0 + 4);
                         nb1 = table_word(req, d1 + 1); q1 = table_word(req, d1 + 2);
@@ -231,8 +236,8 @@ typedef struct {
                             q1 < 16 && r1 < 4 && s1 <= 1 && nb1 >= 1 + s1 && nb1 <= 16 &&
                             q2 < 16 && r2 < 4 && s2 <= 1 && nb2 >= 1 + s2 && nb2 <= 16) {
                             spec = true;
-                            key = [NSString stringWithFormat:@"%@:%u:%u,%u,%u,%u:%u,%u,%u,%u:%u,%u,%u,%u",
-                                                             name, o0, nb0, q0, r0, s0, nb1, q1, r1, s1, nb2, q2, r2, s2];
+                            key = [NSString stringWithFormat:@"%@:%u:%u:%u,%u,%u,%u:%u,%u,%u,%u:%u,%u,%u,%u",
+                                                             name, topo, o0, nb0, q0, r0, s0, nb1, q1, r1, s1, nb2, q2, r2, s2];
                         }
                     }
                 }
@@ -326,6 +331,20 @@ typedef struct {
                                        LQSB_KERNEL_ABI_VERSION, rust_v]);
         return -1;
     }
+    LqsbGpuBackend check_backend = {
+        .ctx = (__bridge void *)self,
+        .table_version = LQSB_KERNEL_ABI_VERSION,
+        .abi_version = LQSB_HOST_ABI_VERSION,
+        .scan = engine_probe_scan,
+        .release = NULL,
+    };
+    int32_t chk = lqsb_gpu_check(&check_backend);
+    if (chk != 0) {
+        if (atomic_load(&_paused) || atomic_load(&_thermal) >= 3) return 1;
+        say(err, err_len,
+            [NSString stringWithFormat:@"Metal GPU parity check failed (code %d)", chk]);
+        return -1;
+    }
     atomic_store(&_probed, 1);
     return 0;
 }
@@ -399,12 +418,12 @@ typedef struct {
     [_idle unlock];
 }
 
-- (uint32_t)scan:(const LqsbScanRequest *)req result:(LqsbScanResult *)out {
+- (uint32_t)scan:(const LqsbScanRequest *)req result:(LqsbScanResult *)out probing:(BOOL)probing {
     /* Counted before the pause is read (in run:), so a drain either sees this scan or this scan sees the pause. */
     [_idle lock];
     _scans++;
     [_idle unlock];
-    uint32_t status = [self run:req result:out];
+    uint32_t status = [self run:req result:out probing:probing];
     [_idle lock];
     _scans--;
     [_idle broadcast];
@@ -412,7 +431,11 @@ typedef struct {
     return status;
 }
 
-- (uint32_t)run:(const LqsbScanRequest *)req result:(LqsbScanResult *)out {
+- (uint32_t)scan:(const LqsbScanRequest *)req result:(LqsbScanResult *)out {
+    return [self scan:req result:out probing:NO];
+}
+
+- (uint32_t)run:(const LqsbScanRequest *)req result:(LqsbScanResult *)out probing:(BOOL)probing {
     memset(out, 0, sizeof *out);
     out->next = req->from;
     out->status = LQSB_UNAVAILABLE;
@@ -421,7 +444,7 @@ typedef struct {
         out->next = req->to;
         return LQSB_DONE;
     }
-    if (!atomic_load(&_probed)) return LQSB_UNAVAILABLE;
+    if (!probing && !atomic_load(&_probed)) return LQSB_UNAVAILABLE;
     if (table_word(req, 2) != LQSB_KERNEL_ABI_VERSION) return LQSB_UNAVAILABLE;
     if ([self shouldStop:req]) {
         out->status = LQSB_STOPPED;
@@ -470,8 +493,8 @@ typedef struct {
         uint32_t status = LQSB_UNAVAILABLE;
         if (ready) {
             status = [self dispatch:req pipe:ps name:name job:job table:table slots:slots run:run cap:cap
-                              group:group rate:rate result:out];
-        } else {
+                              group:group rate:rate probing:probing result:out];
+        } else if (!probing) {
             os_unfair_lock_lock(&_cfg);
             _stats.failures++;
             os_unfair_lock_unlock(&_cfg);
@@ -499,6 +522,7 @@ typedef struct {
                  cap:(uint32_t)cap
                group:(NSUInteger)group
                 rate:(double)rate
+             probing:(BOOL)probing
               result:(LqsbScanResult *)out {
     const uint32_t mode = req->mode;
     const uint32_t stride = (mode == 1 || mode == 2 || mode == 4 || mode == 5) ? _nonce_stride : 0u;
@@ -608,17 +632,19 @@ typedef struct {
         wipe(s.hits.contents, (size_t)c * LQSB_HIT_LEN);
         n += c;
         done_to = s.base + s.count;
-        os_unfair_lock_lock(&_cfg);
-        _stats.gpu_seconds += gpu > 0 ? gpu : 0;
-        _stats.dispatches++;
-        _stats.tries += s.count;
-        /* The rate this kernel runs at, from whole dispatches, moving at most twofold each time. */
-        if (gpu > 0 && s.count == s.want) {
-            double r = (double)s.count / gpu;
-            rate = rate <= 0 ? r : r > 2 * rate ? 2 * rate : r < rate / 2 ? rate / 2 : r;
-            _rates[name] = @(rate);
+        if (!probing) {
+            os_unfair_lock_lock(&_cfg);
+            _stats.gpu_seconds += gpu > 0 ? gpu : 0;
+            _stats.dispatches++;
+            _stats.tries += s.count;
+            /* The rate this kernel runs at, from whole dispatches, moving at most twofold each time. */
+            if (gpu > 0 && s.count == s.want) {
+                double r = (double)s.count / gpu;
+                rate = rate <= 0 ? r : r > 2 * rate ? 2 * rate : r < rate / 2 ? rate / 2 : r;
+                _rates[name] = @(rate);
+            }
+            os_unfair_lock_unlock(&_cfg);
         }
-        os_unfair_lock_unlock(&_cfg);
         [idle addObject:s];
 #ifdef LQSB_METAL_TESTING
         atomic_fetch_add(&_test_hits, c);
@@ -640,6 +666,11 @@ typedef struct {
 }
 
 @end
+
+static uint32_t engine_probe_scan(void *ctx, const LqsbScanRequest *req, LqsbScanResult *out) {
+    LQSBMetalEngine *e = (__bridge LQSBMetalEngine *)ctx;
+    return [e scan:req result:out probing:YES];
+}
 
 static uint32_t engine_scan(void *ctx, const LqsbScanRequest *req, LqsbScanResult *out) {
     LQSBMetalEngine *e = (__bridge LQSBMetalEngine *)ctx;

@@ -1,12 +1,12 @@
 //! Cross-platform GPU acceleration management for PQSB spend grinding.
 //!
-//! - On macOS, initializes, ABI-probes, and registers the vendored Apple Metal
-//!   compute backend (`LQSBMetal.m`) with `lygos_qsb::gpu`, enabling combined
-//!   CPU + Metal work-stealing searches.
+//! - On macOS, initializes, ABI-probes (TV7 + `lqsb_gpu_check` GPU-vs-CPU parity), and
+//!   registers the vendored Apple Metal compute backend (`LQSBMetal.m`) with `lygos_qsb::gpu`,
+//!   enabling combined CPU + Metal work-stealing searches.
 //! - On Linux and Windows when built with `--features vulkan`, dynamically loads
-//!   `libvulkan.so.1` / `vulkan-1.dll`, runs the mode 0 ABI probe and 4-mode
-//!   `lqsb_gpu_check` GPU-vs-CPU parity verification via `Vulkan.cpp`, and
-//!   registers the backend for combined CPU + Vulkan searches.
+//!   `libvulkan.so.1` / `vulkan-1.dll`, runs the mode 0 TV7 ABI probe and `lqsb_gpu_check`
+//!   GPU-vs-CPU parity verification via `Vulkan.cpp`, and registers the backend for combined
+//!   CPU + Vulkan searches.
 //! - On default Linux/Windows builds (without `--features vulkan`) or other
 //!   platforms, reports [`GpuStatus::UnsupportedPlatform`] with zero `unsafe` code.
 
@@ -252,13 +252,15 @@ mod metal_impl {
     fn anchor_ffi_exports() {
         // Keep `lygos_qsb::gpu::ffi`'s C-ABI callbacks live under thin LTO and `-dead_strip`
         // so `liblqsb_metal.a` always resolves `lqsb_metal_source`, `lqsb_gpu_table_version`,
-        // and `lqsb_gpu_register`.
+        // `lqsb_gpu_check`, and `lqsb_gpu_register`.
         let register_fn: unsafe extern "C" fn(*const lygos_qsb::gpu::ffi::LqsbGpuBackend) -> i32 =
             lygos_qsb::gpu::ffi::lqsb_gpu_register;
+        let check_fn: unsafe extern "C" fn(*const lygos_qsb::gpu::ffi::LqsbGpuBackend) -> i32 =
+            lygos_qsb::gpu::ffi::lqsb_gpu_check;
         let source_fn: unsafe extern "C" fn(*mut usize) -> *const u8 =
             lygos_qsb::gpu::ffi::lqsb_metal_source;
         let version_fn: extern "C" fn() -> u32 = lygos_qsb::gpu::ffi::lqsb_gpu_table_version;
-        let _ = std::hint::black_box((register_fn, source_fn, version_fn));
+        let _ = std::hint::black_box((register_fn, check_fn, source_fn, version_fn));
     }
 
     pub(super) fn acquire() -> Result<Arc<MetalInner>, String> {
@@ -469,7 +471,7 @@ mod vulkan_impl {
 
         let mut err: [c_char; 256] = [0; 256];
         // SAFETY: NULL `state` disables crash-marker files on desktop CLI; `err` is a valid
-        // writable buffer of length `err.len()`. Runs mode 0 ABI probe and 4-mode `lqsb_gpu_check`.
+        // writable buffer of length `err.len()`. Runs mode 0 TV7 ABI probe and `lqsb_gpu_check`.
         let raw = unsafe { prepareVulkanWithError(ptr::null(), err.as_mut_ptr(), err.len()) };
         if raw.is_null() {
             return Err(read_c_error(&mut err));
