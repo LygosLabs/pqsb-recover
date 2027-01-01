@@ -41,15 +41,19 @@ using Clock = std::chrono::steady_clock;
 constexpr uint32_t version = 7;
 constexpr uint32_t group = 64;
 constexpr uint32_t dual52Stride = 32;
-constexpr uint64_t maxDispatchTries = 67'108'864ull;
-constexpr size_t maxSpecPipelines = 32;
+constexpr uint32_t defaultCandCap = 1u << 20; // 1,048,576 candidates -> 8 MiB + 4 B VRAM
+constexpr uint32_t pass2WorkGroups = 256u;
+constexpr uint32_t nvidiaVendorId = 0x10DEu;
+constexpr uint64_t maxDispatchTries = 134'217'728ull;
+constexpr size_t maxSpecPipelines = 64;
 constexpr uint32_t modes = 6; // Mode 0 is the startup probe.
 constexpr uint32_t shader[] =
 #include "search.inc"
 ;
 struct Dispatch {
-    uint32_t low, high, count, capacity;
+    uint32_t low, high, count, capacity, one;
 };
+static_assert(sizeof(Dispatch) == 20, "PushConstants must be 20 bytes (5 uint32_t)");
 
 uint32_t readU32(const uint8_t* p, size_t wordIdx) {
     uint32_t v = 0;
@@ -178,6 +182,7 @@ struct DeviceFns {
     PFN_vkCmdPushConstants cmdPushConstants{};
     PFN_vkCmdDispatch cmdDispatch{};
     PFN_vkCmdPipelineBarrier cmdPipelineBarrier{};
+    PFN_vkCmdFillBuffer cmdFillBuffer{};
 
     bool load(PFN_vkGetDeviceProcAddr gdpa, VkDevice dev) {
 #define LOAD_DEV(field, sym) \
@@ -220,6 +225,7 @@ struct DeviceFns {
         LOAD_DEV(cmdPushConstants, vkCmdPushConstants);
         LOAD_DEV(cmdDispatch, vkCmdDispatch);
         LOAD_DEV(cmdPipelineBarrier, vkCmdPipelineBarrier);
+        LOAD_DEV(cmdFillBuffer, vkCmdFillBuffer);
 #undef LOAD_DEV
         return true;
     }
@@ -270,7 +276,7 @@ struct Buffers {
         }
         VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         info.size = static_cast<VkDeviceSize>(size);
-        info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         if (fn.createBuffer(device, &info, nullptr, &buffer) != VK_SUCCESS) return false;
 
         VkMemoryRequirements req{};
@@ -391,16 +397,24 @@ struct Engine : std::enable_shared_from_this<Engine> {
         uint32_t localX;
         uint32_t stride;
         uint32_t shmMode;
+        uint32_t imadDualIssue;
+        uint32_t passMode;
 
         bool operator==(const PipelineKey& o) const {
             return mode == o.mode && spec == o.spec && o0 == o.o0 && o1 == o.o1 &&
                    topo == o.topo && dual52 == o.dual52 && localX == o.localX &&
-                   stride == o.stride && shmMode == o.shmMode;
+                   stride == o.stride && shmMode == o.shmMode &&
+                   imadDualIssue == o.imadDualIssue && passMode == o.passMode;
         }
     };
     struct CachedPipeline {
         PipelineKey key;
         VkPipeline pipeline;
+    };
+    struct Dual52Shape {
+        uint32_t o0;
+        uint32_t o1;
+        uint32_t topo;
     };
 
     InstanceFns inst{};
@@ -419,9 +433,17 @@ struct Engine : std::enable_shared_from_this<Engine> {
     VkCommandPool commands{};
     VkCommandBuffer cmd{};
     VkFence fence{};
+    VkBuffer candBuffer{};
+    VkDeviceMemory candMemory{};
+    VkDeviceSize candSize{0};
+    uint32_t candCap{0};
+    bool candDirty{false};
+    bool isNvidia{false};
     uint32_t maxWorkGroupCountX{65535u};
     uint32_t dual52LocalX{64u};
+    uint32_t dual52PassLocalX{64u};
     uint32_t maxSharedMemory{0u};
+    uint32_t maxStorageBufferRange{0u};
     char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE]{};
 
     // A pause increments the generation so even a rapid resume stops the old scan.
@@ -451,6 +473,8 @@ struct Engine : std::enable_shared_from_this<Engine> {
             if (dev.destroyPipelineLayout && pipelineLayout) dev.destroyPipelineLayout(device, pipelineLayout, nullptr);
             if (dev.destroyDescriptorPool && descriptors) dev.destroyDescriptorPool(device, descriptors, nullptr);
             if (dev.destroyDescriptorSetLayout && layout) dev.destroyDescriptorSetLayout(device, layout, nullptr);
+            if (dev.destroyBuffer && candBuffer) dev.destroyBuffer(device, candBuffer, nullptr);
+            if (dev.freeMemory && candMemory) dev.freeMemory(device, candMemory, nullptr);
             if (dev.destroyDevice) dev.destroyDevice(device, nullptr);
         }
         if (instance && inst.destroyInstance) inst.destroyInstance(instance, nullptr);
@@ -584,17 +608,87 @@ struct Engine : std::enable_shared_from_this<Engine> {
                 dev.getDeviceQueue(device, family, 0, &queue);
                 std::memcpy(name, cand.props.deviceName, sizeof(name));
                 name[sizeof(name) - 1] = '\0';
+                isNvidia = (cand.props.vendorID == nvidiaVendorId);
                 maxWorkGroupCountX = std::max<uint32_t>(1u, cand.props.limits.maxComputeWorkGroupCount[0]);
-                dual52LocalX = (cand.props.limits.maxComputeWorkGroupInvocations >= 128u &&
-                                cand.props.limits.maxComputeWorkGroupSize[0] >= 128u)
-                    ? 128u
-                    : 64u;
+                const uint32_t maxLocalX = std::min(
+                    cand.props.limits.maxComputeWorkGroupInvocations,
+                    cand.props.limits.maxComputeWorkGroupSize[0]);
+                dual52LocalX = (maxLocalX >= 128u) ? 128u : 64u;
+                dual52PassLocalX = (maxLocalX >= 256u) ? 256u : ((maxLocalX >= 128u) ? 128u : 64u);
                 maxSharedMemory = cand.props.limits.maxComputeSharedMemorySize;
+                maxStorageBufferRange = cand.props.limits.maxStorageBufferRange;
                 return true;
             }
         }
 
         writeError(err, err_len, "failed to initialize Vulkan compute device");
+        return false;
+    }
+
+    bool createCandBuffer() {
+        // Allocate persistent DEVICE_LOCAL CandBuf SSBO once (default 1,048,576 entries = 8 MiB + 4 B)
+        // for 2-pass Dual-52 execution. Step down on VRAM pressure; bind a 16 B dummy SSBO (candCap = 0)
+        // if needed so 1-pass modes remain validation-clean on every Vulkan 1.1 device.
+        constexpr uint32_t candidateCaps[] = {defaultCandCap, 1u << 18, 1u << 16, 0u};
+        const uint64_t maxRange = static_cast<uint64_t>(maxStorageBufferRange);
+        if (maxRange < 16ull) return false;
+
+        VkPhysicalDeviceMemoryProperties memoryTypes{};
+        inst.getPhysicalDeviceMemoryProperties(gpu, &memoryTypes);
+        const uint32_t memTypeCount = std::min<uint32_t>(memoryTypes.memoryTypeCount, VK_MAX_MEMORY_TYPES);
+
+        for (uint32_t cap : candidateCaps) {
+            const uint64_t bytesU64 = (cap == 0u) ? 16ull : (4ull + static_cast<uint64_t>(cap) * 8ull);
+            if (bytesU64 > maxRange) continue;
+
+            VkBuffer buf = VK_NULL_HANDLE;
+            VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+            info.size = static_cast<VkDeviceSize>(bytesU64);
+            info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            if (dev.createBuffer(device, &info, nullptr, &buf) != VK_SUCCESS) continue;
+
+            VkMemoryRequirements req{};
+            dev.getBufferMemoryRequirements(device, buf, &req);
+
+            VkDeviceMemory mem = VK_NULL_HANDLE;
+            constexpr VkMemoryPropertyFlags preferredFlags[] = {
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                0,
+            };
+            for (VkMemoryPropertyFlags want : preferredFlags) {
+                for (uint32_t i = 0; i < memTypeCount; ++i) {
+                    if (!(req.memoryTypeBits & (1u << i)) ||
+                        (memoryTypes.memoryTypes[i].propertyFlags & want) != want)
+                        continue;
+                    VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+                    alloc.allocationSize = req.size;
+                    alloc.memoryTypeIndex = i;
+                    if (dev.allocateMemory(device, &alloc, nullptr, &mem) == VK_SUCCESS) break;
+                }
+                if (mem) break;
+            }
+
+            if (!mem || dev.bindBufferMemory(device, buf, mem, 0) != VK_SUCCESS) {
+                if (buf) dev.destroyBuffer(device, buf, nullptr);
+                if (mem) dev.freeMemory(device, mem, nullptr);
+                continue;
+            }
+
+            candBuffer = buf;
+            candMemory = mem;
+            candSize = static_cast<VkDeviceSize>(bytesU64);
+            candCap = cap;
+
+            VkDescriptorBufferInfo candInfo{candBuffer, 0, candSize};
+            VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            write.dstSet = set;
+            write.dstBinding = 3;
+            write.descriptorCount = 1;
+            write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            write.pBufferInfo = &candInfo;
+            dev.updateDescriptorSets(device, 1, &write, 0, nullptr);
+            return true;
+        }
         return false;
     }
 
@@ -606,13 +700,13 @@ struct Engine : std::enable_shared_from_this<Engine> {
         if (dev.allocateCommandBuffers(device, &alloc, &cmd) != VK_SUCCESS ||
             dev.createFence(device, &sync, nullptr, &fence) != VK_SUCCESS) return false;
 
-        VkDescriptorSetLayoutBinding bindings[3]{};
-        for (uint32_t i = 0; i < 3; ++i)
+        VkDescriptorSetLayoutBinding bindings[4]{};
+        for (uint32_t i = 0; i < 4; ++i)
             bindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         VkDescriptorSetLayoutCreateInfo desc{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        desc.bindingCount = 3;
+        desc.bindingCount = 4;
         desc.pBindings = bindings;
-        VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3};
+        VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4};
         VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         pool.maxSets = pool.poolSizeCount = 1;
         pool.pPoolSizes = &size;
@@ -623,6 +717,7 @@ struct Engine : std::enable_shared_from_this<Engine> {
         sets.descriptorSetCount = 1;
         sets.pSetLayouts = &layout;
         if (dev.allocateDescriptorSets(device, &sets, &set) != VK_SUCCESS) return false;
+        if (!createCandBuffer()) return false;
 
         VkPushConstantRange constants{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Dispatch)};
         VkPipelineLayoutCreateInfo config{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
@@ -663,21 +758,26 @@ struct Engine : std::enable_shared_from_this<Engine> {
             uint32_t dual52;
             uint32_t stride;
             uint32_t shmMode;
+            uint32_t imadDualIssue;
+            uint32_t passMode;
         };
         const SpecData data{
             key.mode, key.spec, key.o0, key.topo, key.o1,
             key.localX, key.dual52, key.stride, key.shmMode,
+            key.imadDualIssue, key.passMode,
         };
         const VkSpecializationMapEntry entries[] = {
-            {0u,  static_cast<uint32_t>(offsetof(SpecData, mode)),    sizeof(uint32_t)},
-            {1u,  static_cast<uint32_t>(offsetof(SpecData, spec)),    sizeof(uint32_t)},
-            {2u,  static_cast<uint32_t>(offsetof(SpecData, o0)),      sizeof(uint32_t)},
-            {3u,  static_cast<uint32_t>(offsetof(SpecData, topo)),    sizeof(uint32_t)},
-            {12u, static_cast<uint32_t>(offsetof(SpecData, o1)),      sizeof(uint32_t)},
-            {13u, static_cast<uint32_t>(offsetof(SpecData, localX)),  sizeof(uint32_t)},
-            {14u, static_cast<uint32_t>(offsetof(SpecData, dual52)),  sizeof(uint32_t)},
-            {15u, static_cast<uint32_t>(offsetof(SpecData, stride)),  sizeof(uint32_t)},
-            {16u, static_cast<uint32_t>(offsetof(SpecData, shmMode)), sizeof(uint32_t)},
+            {0u,  static_cast<uint32_t>(offsetof(SpecData, mode)),          sizeof(uint32_t)},
+            {1u,  static_cast<uint32_t>(offsetof(SpecData, spec)),          sizeof(uint32_t)},
+            {2u,  static_cast<uint32_t>(offsetof(SpecData, o0)),            sizeof(uint32_t)},
+            {3u,  static_cast<uint32_t>(offsetof(SpecData, topo)),          sizeof(uint32_t)},
+            {12u, static_cast<uint32_t>(offsetof(SpecData, o1)),            sizeof(uint32_t)},
+            {13u, static_cast<uint32_t>(offsetof(SpecData, localX)),        sizeof(uint32_t)},
+            {14u, static_cast<uint32_t>(offsetof(SpecData, dual52)),        sizeof(uint32_t)},
+            {15u, static_cast<uint32_t>(offsetof(SpecData, stride)),        sizeof(uint32_t)},
+            {16u, static_cast<uint32_t>(offsetof(SpecData, shmMode)),       sizeof(uint32_t)},
+            {17u, static_cast<uint32_t>(offsetof(SpecData, imadDualIssue)), sizeof(uint32_t)},
+            {18u, static_cast<uint32_t>(offsetof(SpecData, passMode)),      sizeof(uint32_t)},
         };
         const VkSpecializationInfo specialization{
             static_cast<uint32_t>(sizeof(entries) / sizeof(entries[0])),
@@ -719,7 +819,7 @@ struct Engine : std::enable_shared_from_this<Engine> {
         return compiled;
     }
 
-    bool detectDual52(const LqsbScanRequest& r, PipelineKey& outKey) const {
+    bool detectDual52(const LqsbScanRequest& r, Dual52Shape& outShape) const {
         constexpr size_t DESC_AT = 48;
         constexpr size_t DESC_LEN = 16;
         if (r.mode != 5u || maxSharedMemory < 2048u) return false;
@@ -758,7 +858,7 @@ struct Engine : std::enable_shared_from_this<Engine> {
                    static_cast<uint64_t>(wordsW) + 16ULL <= static_cast<uint64_t>(tableWords);
         };
         if (!isDual52Desc(d1) || !isDual52Desc(d2)) return false;
-        outKey = PipelineKey{5u, 1u, o0, o1, topo, 1u, dual52LocalX, dual52Stride, 0u};
+        outShape = Dual52Shape{o0, o1, topo};
         return true;
     }
 
@@ -766,6 +866,12 @@ struct Engine : std::enable_shared_from_this<Engine> {
     // owns the buffers until its fence signals, so an unfinished dispatch takes them along.
     bool dispatch(std::unique_ptr<Buffers>& buffers, VkPipeline pipeline, const Dispatch& args,
                   uint32_t triesPerGroup) {
+        const uint64_t groupsU64 =
+            (static_cast<uint64_t>(args.count) + static_cast<uint64_t>(triesPerGroup) - 1ull) /
+            static_cast<uint64_t>(triesPerGroup);
+        if (groupsU64 == 0ull || groupsU64 > static_cast<uint64_t>(maxWorkGroupCountX)) return false;
+        const uint32_t groups = static_cast<uint32_t>(groupsU64);
+
         VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         if (dev.resetCommandPool(device, commands, 0) != VK_SUCCESS ||
@@ -774,8 +880,6 @@ struct Engine : std::enable_shared_from_this<Engine> {
         dev.cmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
         dev.cmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &set, 0, nullptr);
         dev.cmdPushConstants(cmd, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(args), &args);
-        const uint32_t groups = static_cast<uint32_t>(
-            (static_cast<uint64_t>(args.count) + triesPerGroup - 1u) / triesPerGroup);
         dev.cmdDispatch(cmd, groups, 1, 1);
         VkMemoryBarrier read{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         read.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -792,6 +896,95 @@ struct Engine : std::enable_shared_from_this<Engine> {
         if (waited == VK_TIMEOUT) marker.block();
         abandon(buffers.release());
         return false;
+    }
+
+    // Single-command-buffer 2-pass Dual-52 dispatch:
+    //   fill(HitsBuf.count, CandBuf.candCount) -> Pass 1 (Stage-1+2 -> CandBuf) ->
+    //   barrier -> Pass 2 (Gate-1+cold verify -> HitsBuf) -> barrier -> host read.
+    bool dispatchTwoPass(std::unique_ptr<Buffers>& buffers, VkPipeline pass1Pipeline, VkPipeline pass2Pipeline,
+                         const Dispatch& pass1Args, const Dispatch& pass2Args, uint32_t triesPerGroup) {
+        const uint64_t groupsU64 =
+            (static_cast<uint64_t>(pass1Args.count) + static_cast<uint64_t>(triesPerGroup) - 1ull) /
+            static_cast<uint64_t>(triesPerGroup);
+        if (groupsU64 == 0ull || groupsU64 > static_cast<uint64_t>(maxWorkGroupCountX)) return false;
+        const uint32_t pass1Groups = static_cast<uint32_t>(groupsU64);
+        const uint32_t pass2Groups = std::min<uint32_t>(pass2WorkGroups, maxWorkGroupCountX);
+
+        VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        if (dev.resetCommandPool(device, commands, 0) != VK_SUCCESS ||
+            dev.resetFences(device, 1, &fence) != VK_SUCCESS ||
+            dev.beginCommandBuffer(cmd, &begin) != VK_SUCCESS) return false;
+
+        dev.cmdFillBuffer(cmd, buffers->buffer, buffers->ranges[2].offset, 4, 0u);
+        dev.cmdFillBuffer(cmd, candBuffer, 0, 4, 0u);
+
+        VkMemoryBarrier fillToCompute{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        fillToCompute.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        fillToCompute.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        dev.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                               0, 1, &fillToCompute, 0, nullptr, 0, nullptr);
+
+        dev.cmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pass1Pipeline);
+        dev.cmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &set, 0, nullptr);
+        dev.cmdPushConstants(cmd, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pass1Args), &pass1Args);
+        dev.cmdDispatch(cmd, pass1Groups, 1, 1);
+
+        VkMemoryBarrier pass1ToPass2{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        pass1ToPass2.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        pass1ToPass2.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        dev.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                               0, 1, &pass1ToPass2, 0, nullptr, 0, nullptr);
+
+        dev.cmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pass2Pipeline);
+        dev.cmdPushConstants(cmd, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pass2Args), &pass2Args);
+        dev.cmdDispatch(cmd, pass2Groups, 1, 1);
+
+        VkMemoryBarrier computeToHost{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        computeToHost.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        computeToHost.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        dev.cmdPipelineBarrier(cmd,
+                               VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                               VK_PIPELINE_STAGE_HOST_BIT,
+                               0, 1, &computeToHost, 0, nullptr, 0, nullptr);
+
+        if (dev.endCommandBuffer(cmd) != VK_SUCCESS) return false;
+        VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        submit.commandBufferCount = 1;
+        submit.pCommandBuffers = &cmd;
+        if (dev.queueSubmit(queue, 1, &submit, fence) != VK_SUCCESS) return false;
+        candDirty = true;
+        const auto waited = dev.waitForFences(device, 1, &fence, VK_TRUE, patience.load());
+        if (waited == VK_SUCCESS) return true;
+        if (waited == VK_TIMEOUT) marker.block();
+        abandon(buffers.release());
+        return false;
+    }
+
+    // Securely zero CandBuf in VRAM after a 2-pass scan completes (must be called under `busy`).
+    void wipeCandBuffer() {
+        if (!candDirty || lost || !device || !candBuffer || candSize == 0) return;
+        VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        if (dev.resetCommandPool(device, commands, 0) != VK_SUCCESS ||
+            dev.resetFences(device, 1, &fence) != VK_SUCCESS ||
+            dev.beginCommandBuffer(cmd, &begin) != VK_SUCCESS) {
+            return;
+        }
+        dev.cmdFillBuffer(cmd, candBuffer, 0, candSize, 0u);
+        if (dev.endCommandBuffer(cmd) != VK_SUCCESS) return;
+        VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        submit.commandBufferCount = 1;
+        submit.pCommandBuffers = &cmd;
+        if (dev.queueSubmit(queue, 1, &submit, fence) != VK_SUCCESS) return;
+        const auto waited = dev.waitForFences(device, 1, &fence, VK_TRUE, patience.load());
+        if (waited == VK_SUCCESS) {
+            candDirty = false;
+            return;
+        }
+        if (waited == VK_TIMEOUT) marker.block();
+        fail();
+        abandon(nullptr);
     }
 
     // Search on without the GPU while a thread of its own waits for the driver, then wipes
@@ -822,7 +1015,7 @@ struct Engine : std::enable_shared_from_this<Engine> {
         if (!b->create(inst, gpu, set, 32, 4, 4)) return false;
         std::memset(b->mapped, 0, b->size);
         // Mode zero runs a known-answer check and returns the shader's table version.
-        return build(0) && dispatch(b, pipelines[0], {0, 0, 1, 0}, group) &&
+        return build(0) && dispatch(b, pipelines[0], {0u, 0u, 1u, 0u, 1u}, group) &&
             *reinterpret_cast<uint32_t*>(b->at(2)) == version;
     }
 
@@ -858,14 +1051,37 @@ struct Engine : std::enable_shared_from_this<Engine> {
             (r.mode == 3 && (header[9] < 3 || header[9] > 5))) return out.status;
 
         VkPipeline pipeline = pipelines[r.mode];
+        VkPipeline pass1Pipeline = VK_NULL_HANDLE;
+        VkPipeline pass2Pipeline = VK_NULL_HANDLE;
         uint32_t triesPerGroup = group;
         bool dual52 = false;
-        PipelineKey specKey{};
-        if (detectDual52(r, specKey)) {
-            if (VkPipeline specialized = getSpecializedPipeline(specKey)) {
-                pipeline = specialized;
-                triesPerGroup = specKey.localX * specKey.stride;
-                dual52 = true;
+        bool twoPass = false;
+        Dual52Shape shape{};
+        if (detectDual52(r, shape)) {
+            const uint32_t imad = isNvidia ? 1u : 0u;
+            if (candCap > 0u && candBuffer != VK_NULL_HANDLE) {
+                const PipelineKey p1Key{
+                    5u, 1u, shape.o0, shape.o1, shape.topo, 1u, dual52PassLocalX, dual52Stride, 0u, imad, 1u};
+                const PipelineKey p2Key{
+                    5u, 1u, shape.o0, shape.o1, shape.topo, 1u, dual52PassLocalX, dual52Stride, 0u, 0u, 2u};
+                VkPipeline p1 = getSpecializedPipeline(p1Key);
+                VkPipeline p2 = p1 ? getSpecializedPipeline(p2Key) : VK_NULL_HANDLE;
+                if (p1 && p2) {
+                    pass1Pipeline = p1;
+                    pass2Pipeline = p2;
+                    triesPerGroup = p1Key.localX * p1Key.stride;
+                    dual52 = true;
+                    twoPass = true;
+                }
+            }
+            if (!twoPass) {
+                const PipelineKey singleKey{
+                    5u, 1u, shape.o0, shape.o1, shape.topo, 1u, dual52LocalX, dual52Stride, 0u, imad, 0u};
+                if (VkPipeline specialized = getSpecializedPipeline(singleKey)) {
+                    pipeline = specialized;
+                    triesPerGroup = singleKey.localX * singleKey.stride;
+                    dual52 = true;
+                }
             }
         }
 
@@ -874,6 +1090,13 @@ struct Engine : std::enable_shared_from_this<Engine> {
         std::unique_ptr<Buffers> b(new (std::nothrow) Buffers(device, dev));
         if (!b) return out.status;
         Working working;
+        struct CandWiper {
+            Engine& engine;
+            bool enabled;
+            ~CandWiper() {
+                if (enabled) engine.wipeCandBuffer();
+            }
+        } candWiper{*this, twoPass};
         if (!b->create(inst, gpu, set, r.job_len, r.table_len, 4 + slots * LQSB_HIT_LEN)) return out.status;
         std::memcpy(b->at(0), r.job, r.job_len);
         std::memset(b->at(0) + r.job_len, 0, static_cast<size_t>(b->ranges[0].range) - r.job_len);
@@ -883,14 +1106,15 @@ struct Engine : std::enable_shared_from_this<Engine> {
         const uint64_t hwCap = static_cast<uint64_t>(maxWorkGroupCountX) * static_cast<uint64_t>(triesPerGroup);
         const uint64_t maxTriesU64 = std::min<uint64_t>(maxDispatchTries, hwCap);
         const uint64_t alignedMaxTries = std::max<uint64_t>(
-            triesPerGroup, (maxTriesU64 / triesPerGroup) * triesPerGroup);
-        const uint64_t initialTries = std::min<uint64_t>(dual52 ? (1ull << 18) : 4096ull, alignedMaxTries);
+            static_cast<uint64_t>(triesPerGroup), (maxTriesU64 / triesPerGroup) * triesPerGroup);
+        const uint64_t initialTries = std::min<uint64_t>(
+            dual52 ? (twoPass ? (1ull << 20) : (1ull << 18)) : 4096ull, alignedMaxTries);
         while (out.next < r.to) {
             if (stop()) return out.status = LQSB_STOPPED;
             const bool hot = thermal >= 2;
             const double ms = (signing ? 50.0 : 20.0) / (hot ? 4 : 1);
             // The first dispatch measures the GPU, then size subsequent dispatches to the time
-            // budget up to 67.1M tries (bounded by maxComputeWorkGroupCount[0] * local_x * stride).
+            // budget up to maxDispatchTries (bounded by maxComputeWorkGroupCount[0] * local_x * stride).
             uint64_t targetU64 = initialTries;
             if (rate > 0.0) {
                 const double raw = std::clamp(
@@ -901,15 +1125,36 @@ struct Engine : std::enable_shared_from_this<Engine> {
             }
             const auto n = static_cast<uint32_t>(std::min<uint64_t>(r.to - out.next, targetU64));
             const auto capacity = static_cast<uint32_t>(std::min<size_t>(slots, r.hits_cap - static_cast<size_t>(out.n_hits)));
-            *found = 0;
             const auto start = Clock::now();
-            const Dispatch args{
-                static_cast<uint32_t>(out.next),
-                static_cast<uint32_t>(out.next >> 32),
-                n,
-                capacity,
-            };
-            if (!dispatch(b, pipeline, args, triesPerGroup)) return fail();
+            if (twoPass) {
+                const Dispatch pass1Args{
+                    static_cast<uint32_t>(out.next),
+                    static_cast<uint32_t>(out.next >> 32),
+                    n,
+                    candCap,
+                    1u,
+                };
+                const Dispatch pass2Args{
+                    static_cast<uint32_t>(out.next),
+                    static_cast<uint32_t>(out.next >> 32),
+                    candCap,
+                    capacity,
+                    1u,
+                };
+                if (!dispatchTwoPass(b, pass1Pipeline, pass2Pipeline, pass1Args, pass2Args, triesPerGroup)) {
+                    return fail();
+                }
+            } else {
+                *found = 0;
+                const Dispatch args{
+                    static_cast<uint32_t>(out.next),
+                    static_cast<uint32_t>(out.next >> 32),
+                    n,
+                    capacity,
+                    1u,
+                };
+                if (!dispatch(b, pipeline, args, triesPerGroup)) return fail();
+            }
             const auto elapsed = Clock::now() - start;
             // A short tail measures submission overhead. Learn only from full dispatches,
             // and limit how much a single slow or fast sample can change the next budget.
@@ -918,18 +1163,21 @@ struct Engine : std::enable_shared_from_this<Engine> {
                 const double measured = static_cast<double>(n) / std::max(0.05, took);
                 rate = rate > 0.0 ? std::clamp(measured, rate * 0.5, rate * 2.0) : measured;
             }
-            if (*found > capacity) {
+            const uint32_t hitCount = *found;
+            if (hitCount > capacity) {
                 out.cpu_to = out.next + n;
                 return out.status = LQSB_OVERFLOW;
             }
-            std::memcpy(
-                r.hits + static_cast<size_t>(out.n_hits) * LQSB_HIT_LEN,
-                found + 1,
-                static_cast<size_t>(*found) * LQSB_HIT_LEN);
-            out.n_hits += *found;
+            if (hitCount > 0u) {
+                std::memcpy(
+                    r.hits + static_cast<size_t>(out.n_hits) * LQSB_HIT_LEN,
+                    found + 1,
+                    static_cast<size_t>(hitCount) * LQSB_HIT_LEN);
+            }
+            out.n_hits += hitCount;
             out.next += n;
             completed += n;
-            if (r.progress) r.progress(r.control, n, *found);
+            if (r.progress) r.progress(r.control, n, hitCount);
             if (hot && out.next < r.to && !stop()) std::this_thread::sleep_for(elapsed);
         }
         return out.status = LQSB_DONE;

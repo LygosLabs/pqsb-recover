@@ -205,7 +205,7 @@ Global flags such as `--network`, `--esplora`, `--rpc-url`, `--state-file`, `--n
 
 - **CPU SHA-256 extensions (all platforms):** Automatically detects and uses `x86-64 SHA-NI` or `ARMv8 SHA-2` instructions at runtime, falling back to portable SHA-256 where unavailable.
 - **macOS Apple Metal GPU (`Combined` CPU + Metal work-stealing):** On macOS (`aarch64-apple-darwin` and `x86_64-apple-darwin`), `pqsb-recover` automatically compiles the embedded TV7 Metal compute kernel (`lygos-qsb`), probes ABI v7 compatibility (including star-topology specialization, Dual-52 threadgroup Stage-1 stream compaction, and `lqsb_gpu_check` 8-job GPU-vs-CPU parity verification across all lock kinds), and runs `lygos-qsb`'s combined CPU + Metal work-stealing engine.
-- **Linux & Windows Vulkan 1.1 GPU (`Combined` CPU + Vulkan work-stealing):** Pre-built Linux and Windows release binaries — and source builds compiled with `cargo build --release --features vulkan` (requiring `glslc` and Vulkan headers such as `libvulkan-dev` / `vulkan-headers` on Linux or the LunarG Vulkan SDK on Windows) — compile `lygos_qsb::gpu::VULKAN_SOURCE` directly at build time and accelerate spend grinding on **NVIDIA, AMD, and Intel** Vulkan 1.1+ GPUs (including Dual-52 workgroup Stage-1 stream compaction and 256-byte shared templates for two-level Star spends):
+- **Linux & Windows Vulkan 1.1 GPU (`Combined` CPU + Vulkan work-stealing):** Pre-built Linux and Windows release binaries — and source builds compiled with `cargo build --release --features vulkan` (requiring `glslc` and Vulkan headers such as `libvulkan-dev` / `vulkan-headers` on Linux or the LunarG Vulkan SDK on Windows) — compile `lygos_qsb::gpu::VULKAN_SOURCE` directly at build time and accelerate spend grinding on **NVIDIA, AMD, and Intel** Vulkan 1.1+ GPUs (including Dual-52 workgroup Stage-1 stream compaction, 256-byte shared templates, single-command-buffer 2-pass cold-verify split, and NVIDIA `IMAD` dual-issue for two-level Star spends):
   - **Zero link-time Vulkan dependency:** `libvulkan.so.1` (Linux) and `vulkan-1.dll` (Windows) are loaded dynamically at runtime via `dlopen` / `LoadLibraryExA`. On headless servers or driverless systems, `pqsb-recover` never fails to start and falls back cleanly to CPU-only signing.
   - **Discrete GPU priority & software-driver skip:** Automatically prefers discrete GPUs (NVIDIA / AMD) over integrated GPUs and skips CPU software renderers (`llvmpipe` / SwiftShader) so they never compete with native CPU search threads.
   - **Built-in startup parity gate:** Before registering a Vulkan GPU, `pqsb-recover` runs both the mode 0 TV7 ABI probe and `lygos-qsb`'s `lqsb_gpu_check` 8-job GPU-vs-CPU parity verification (covering chain and star topologies across all lock kinds), rejecting any misbehaving driver automatically.
@@ -248,7 +248,7 @@ To recover funds without ever putting your BIP-39 mnemonic on an internet-connec
 
 ```bash
 sha256sum -c --ignore-missing SHA256SUMS.txt
-gh attestation verify pqsb-recover-v0.6.0-x86_64-unknown-linux-musl.tar.gz \
+gh attestation verify pqsb-recover-v0.6.1-x86_64-unknown-linux-musl.tar.gz \
   --repo LygosLabs/pqsb-recover
 ```
 
@@ -405,7 +405,7 @@ pqsb-recover --json status
 
 ## Verifying Derivation & Formal Proofs Independently
 
-You do not have to trust `pqsb-recover` on faith. All PQSB cryptographic locks, TV7 GPU kernels, Lean 4 formal proofs, and independent Python reference vectors live in the public MIT-licensed [`LygosLabs/lygos-qsb`](https://github.com/LygosLabs/lygos-qsb) repository, which `pqsb-recover` imports directly by pinned release tag (`v0.4.0`):
+You do not have to trust `pqsb-recover` on faith. All PQSB cryptographic locks, TV7 GPU kernels, Lean 4 formal proofs, and independent Python reference vectors live in the public MIT-licensed [`LygosLabs/lygos-qsb`](https://github.com/LygosLabs/lygos-qsb) repository, which `pqsb-recover` imports directly by pinned release tag (`v0.4.1`):
 
 - **Normative specification**: [`docs/derivation-v1.md`](docs/derivation-v1.md) — defines SLIP-21 (`"Lygos PQSB"`), vault labels, keyed HMAC-SHA256 streams, scalar window drawing, and the BIP-66 signature-encoding predicate.
 - **Core library, Lean 4.36 proofs & reference vectors**: [`LygosLabs/lygos-qsb`](https://github.com/LygosLabs/lygos-qsb) — houses the complete Rust PQSB library, 3-way differential conformance suite, self-contained Lean 4.36 proof suite (`proofs/pqsb-lean`), independent pure-Python vector generators (`tests/vectors/pqsb-v1`, `tests/vectors/tags113`), and mined mainnet fixtures (`tests/vectors/espresso-mainnet`).
