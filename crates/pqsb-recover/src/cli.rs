@@ -17,14 +17,14 @@ use std::io::{self, IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bitcoin::hashes::{sha256, Hash as _};
-use bitcoin::{Address, Script, Transaction, Txid};
+use bitcoin::{Address, Amount, OutPoint, Script, ScriptBuf, Transaction, TxOut, Txid};
 use clap::{Args, CommandFactory as _, Parser, Subcommand, ValueEnum};
 use lygos_qsb::kind::{Family, LockKind, VaultLock};
-use lygos_qsb::search::Control;
-use lygos_qsb::spend::{Funding, SpendMode};
+use lygos_qsb::search::{self, Control};
+use lygos_qsb::spend::{Funding, SearchSeed, SpendMode, SpendTemplate};
 use lygos_qsb::Network;
 use serde::Serialize;
 use zeroize::Zeroizing;
@@ -55,7 +55,7 @@ use crate::watch::{
 use crate::wizard;
 
 pub(crate) const DEFAULT_KINDS_CSV: &str =
-    "tags-79-h256-turbo,tags-87-h256,tags-80-v2,tags-87,tags-80,pins-80,mpins-80-dev,legacy-124";
+    "tags-79-h256-turbo,tags-85-h256,tags-87-h256,tags-80,pins-80,mpins-80-dev,legacy-124-h256,legacy-124";
 
 const CLI_AFTER_HELP: &str = "\
 EXAMPLES:
@@ -72,7 +72,10 @@ EXAMPLES:
   pqsb-recover status
 
   # Sweep a discovered SegWit vault to your destination address:
-  pqsb-recover spend --kind tags-80 --index 0 --to <YOUR_BITCOIN_ADDRESS>";
+  pqsb-recover spend --kind tags-85-h256 --index 0 --to <YOUR_BITCOIN_ADDRESS>
+
+  # Benchmark CPU + GPU search throughput (no seed required):
+  pqsb-recover bench --kind tags-85-h256 --mode two-level";
 
 const RECOVER_AFTER_HELP: &str = "\
 EXAMPLES:
@@ -105,7 +108,10 @@ EXAMPLES:
   pqsb-recover spend --kind tags-80 --index 0 --to <YOUR_BITCOIN_ADDRESS>
 
   # Faster SegWit grinding (~2x) with explicit fee rate and non-interactive confirm:
-  pqsb-recover spend --kind tags-80 --index 0 --to <YOUR_BITCOIN_ADDRESS> --mode two-level --fee-rate 10 --yes
+  pqsb-recover spend --kind tags-85-h256 --index 0 --to <YOUR_BITCOIN_ADDRESS> --mode two-level --fee-rate 10 --yes
+
+  # Build a TRUC v3 + 240-sat P2A CPFP-bumpable spend (strict SIGHASH_ALL 0x01):
+  pqsb-recover spend --kind tags-85-h256 --index 0 --to <YOUR_BITCOIN_ADDRESS> --mode two-level --truc --fee-rate 10
 
   # Dry-run without broadcasting (prints signed raw transaction hex):
   pqsb-recover spend --kind tags-80 --index 0 --to <YOUR_BITCOIN_ADDRESS> --dry-run
@@ -178,6 +184,17 @@ EXAMPLES:
 
   # Machine-readable health report on testnet4:
   pqsb-recover --network testnet4 --json doctor";
+
+const BENCH_AFTER_HELP: &str = "\
+EXAMPLES:
+  # Benchmark combined CPU + GPU throughput on tags-85-h256 two-level (no seed required):
+  pqsb-recover bench --kind tags-85-h256 --mode two-level
+
+  # Measure GPU-only Vulkan/Metal throughput:
+  pqsb-recover bench --kind tags-85-h256 --mode two-level --gpu-only
+
+  # Measure CPU-only throughput with machine-readable JSON:
+  pqsb-recover --no-gpu --json bench --kind tags-85-h256 --mode two-level";
 
 /// Standalone open-source recovery CLI for Lygos PQSB Quantum Vaults.
 #[derive(Debug, Parser)]
@@ -327,18 +344,18 @@ impl From<NetworkArg> for Network {
 pub enum LockKindArg {
     #[value(name = "tags-79-h256-turbo")]
     Tags79H256Turbo,
+    #[value(name = "tags-85-h256")]
+    Tags85H256,
     #[value(name = "tags-87-h256")]
     Tags87H256,
-    #[value(name = "tags-80-v2")]
-    Tags80V2,
-    #[value(name = "tags-87")]
-    Tags87,
     #[value(name = "tags-80")]
     Tags80,
     #[value(name = "pins-80")]
     Pins80,
     #[value(name = "mpins-80-dev")]
     Mpins80Dev,
+    #[value(name = "legacy-124-h256")]
+    Legacy124H256,
     #[value(name = "legacy-124")]
     Legacy124,
 }
@@ -347,12 +364,12 @@ impl From<LockKindArg> for LockKind {
     fn from(value: LockKindArg) -> Self {
         match value {
             LockKindArg::Tags79H256Turbo => Self::Tags79H256Turbo,
+            LockKindArg::Tags85H256 => Self::Tags85H256,
             LockKindArg::Tags87H256 => Self::Tags87H256,
-            LockKindArg::Tags80V2 => Self::Tags80V2,
-            LockKindArg::Tags87 => Self::Tags87,
             LockKindArg::Tags80 => Self::Tags80,
             LockKindArg::Pins80 => Self::Pins80,
             LockKindArg::Mpins80Dev => Self::Mpins80Dev,
+            LockKindArg::Legacy124H256 => Self::Legacy124H256,
             LockKindArg::Legacy124 => Self::Legacy124,
         }
     }
@@ -420,6 +437,10 @@ pub enum Command {
 
     /// Independently verify a signed PQSB spend transaction through the pure-Rust consensus gate.
     VerifyTx(VerifyTxArgs),
+
+    /// Benchmark CPU / GPU PQSB search throughput on a deterministic dummy vault (no seed required).
+    #[command(after_help = BENCH_AFTER_HELP)]
+    Bench(BenchArgs),
 }
 
 /// Arguments for `pqsb-recover recover` (guided interactive recovery wizard).
@@ -545,6 +566,11 @@ pub struct SpendArgs {
     /// Search mode [default: fresh]. Pass `--mode two-level` for ~2x faster SegWit grinding.
     #[arg(long, value_enum)]
     pub mode: Option<SpendModeArg>,
+
+    /// Build a BIP-431 TRUC v3 (`nVersion = 3`) spend with a 240-sat BIP-433 P2A CPFP anchor
+    /// (strict `SIGHASH_ALL 0x01`; pure-SHA-256 SegWit locks only).
+    #[arg(long)]
+    pub truc: bool,
 
     /// Specific funding UTXO outpoint (`TXID:VOUT`), required when spending from a multi-UTXO vault.
     #[arg(long = "outpoint", alias = "utxo", value_name = "TXID:VOUT")]
@@ -749,6 +775,43 @@ pub struct VerifyTxArgs {
     /// Signed spend transaction as raw hex or path to a file containing raw hex.
     #[arg(long, value_name = "HEX_OR_FILE")]
     pub spend_tx: String,
+}
+
+/// Arguments for `pqsb-recover bench`.
+#[derive(Debug, Args)]
+pub struct BenchArgs {
+    /// Lock kind to benchmark [default: tags-85-h256].
+    #[arg(long, value_enum, default_value_t = LockKindArg::Tags85H256)]
+    pub kind: LockKindArg,
+
+    /// Search mode to benchmark [default: two-level; use `fresh` for legacy kinds].
+    #[arg(long, value_enum, default_value_t = SpendModeArg::TwoLevel)]
+    pub mode: SpendModeArg,
+
+    /// Number of search tries to scan (defaults to an auto-sized run for the active engine).
+    #[arg(long, value_name = "N")]
+    pub tries: Option<u64>,
+
+    /// CPU worker threads (`0` uses all available logical cores).
+    #[arg(long, default_value_t = 0)]
+    pub threads: usize,
+
+    /// Measure the registered GPU backend alone without CPU work-stealing workers.
+    #[arg(long)]
+    pub gpu_only: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct BenchReport {
+    kind: LockKind,
+    mode: String,
+    engine: String,
+    threads: usize,
+    gpu_only: bool,
+    tries: u64,
+    elapsed_ms: u64,
+    tries_per_sec: u64,
+    hits_found: usize,
 }
 
 #[derive(Serialize)]
@@ -1042,6 +1105,7 @@ pub fn dispatch(cli: &Cli, control: &Control, search_active: &AtomicBool) -> Res
         Some(Command::Doctor(args)) => cmd_doctor(cli, args),
         Some(Command::Derive(args)) => cmd_derive(cli, args),
         Some(Command::VerifyTx(args)) => cmd_verify_tx(cli, args),
+        Some(Command::Bench(args)) => cmd_bench(cli, args, control),
     }
 }
 
@@ -1085,10 +1149,12 @@ pub(crate) fn render_review_card_for_spend(
         output_sats: review.output_sats,
         change_address: review.change_address.as_deref(),
         change_sats: review.change_sats,
+        p2a_anchor_sats: review.p2a_anchor_sats,
         fee_sats: review.fee_sats,
         vsize_bound: review.vsize_bound,
         effective_sat_vb: review.effective_sat_vb,
         spend_mode: review.spend_mode,
+        truc: review.truc,
         threads: review.threads,
         gpu_engine,
         resuming_tries: review.resuming_tries,
@@ -1569,9 +1635,10 @@ fn cmd_derive(cli: &Cli, args: &DeriveArgs) -> Result<()> {
             } else {
                 println!(
                     "\n{}",
-                    style.dim(
-                        "Note: legacy-124 bare scripts have no standard Bitcoin address to encode as a QR code."
-                    )
+                    style.dim(&format!(
+                        "Note: {} bare scripts have no standard Bitcoin address to encode as a QR code.",
+                        kind.id()
+                    ))
                 );
             }
         }
@@ -1601,6 +1668,214 @@ fn cmd_verify_tx(cli: &Cli, args: &VerifyTxArgs) -> Result<()> {
     } else {
         print_verified_tx(&report, cli.stdout_style());
     }
+    Ok(())
+}
+
+fn build_bench_job(kind: LockKind, mode: SpendMode) -> Result<lygos_qsb::job::Job> {
+    let dummy_s21 = [0x42u8; 32];
+    let lock = VaultLock::derive(&dummy_s21, Network::Regtest, kind, 0)?;
+    let pay_spk = ScriptBuf::from_bytes([&[0x00, 0x14][..], &[0x22; 20]].concat());
+    let tpl = SpendTemplate::new(
+        kind.family(),
+        OutPoint::null(),
+        100_000,
+        vec![TxOut {
+            value: Amount::from_sat(90_000),
+            script_pubkey: pay_spk,
+        }],
+    )?
+    .with_width(lygos_qsb::spend::EpochWidth::for_kind(kind))
+    .with_mode(mode)?;
+    let seed = SearchSeed::saved([0x51u8; 32]);
+
+    let job = match &lock {
+        VaultLock::Pins(l) => match mode {
+            SpendMode::TwoLevel => lygos_qsb::job::pins_epoch_job(l, &tpl, &seed, 0)?,
+            SpendMode::Fresh | SpendMode::FreshAligned => {
+                lygos_qsb::job::pins_nonce_job(l, &tpl, &seed)?
+            }
+        },
+        VaultLock::TagsH256(l) => match mode {
+            SpendMode::TwoLevel => lygos_qsb::job::tags_h256_epoch_job(l, &tpl, &seed, 0)?,
+            SpendMode::Fresh | SpendMode::FreshAligned => {
+                lygos_qsb::job::tags_h256_nonce_job(l, &tpl, &seed)?
+            }
+        },
+        VaultLock::Legacy(l) => lygos_qsb::job::legacy_nonce_job(l, &tpl, &seed)?,
+        VaultLock::LegacyH256(l) => lygos_qsb::job::legacy_h256_nonce_job(l, &tpl, &seed)?,
+    };
+    Ok(job)
+}
+
+fn format_tries_per_sec(tries_per_sec: u64) -> String {
+    if tries_per_sec >= 1_000_000_000 {
+        let whole = tries_per_sec / 1_000_000_000;
+        let frac = (tries_per_sec % 1_000_000_000) / 10_000_000;
+        format!("{whole}.{frac:02} G tries/s")
+    } else if tries_per_sec >= 1_000_000 {
+        let whole = tries_per_sec / 1_000_000;
+        let frac = (tries_per_sec % 1_000_000) / 10_000;
+        format!("{whole}.{frac:02} M tries/s")
+    } else if tries_per_sec >= 1_000 {
+        let whole = tries_per_sec / 1_000;
+        let frac = (tries_per_sec % 1_000) / 10;
+        format!("{whole}.{frac:02} K tries/s")
+    } else {
+        format!("{tries_per_sec} tries/s")
+    }
+}
+
+fn run_bench_scan(
+    engine: &dyn search::Engine,
+    job: &lygos_qsb::job::Job,
+    target_tries: u64,
+    control: &Control,
+) -> Result<(u64, usize, Duration)> {
+    // Short warmup compiles/caches GPU pipelines before steady-state timing.
+    let warmup_tries = 4_096u64.min(target_tries).min(job.space());
+    if warmup_tries > 0 && !control.is_cancelled() {
+        let warmup_ctrl = Control::new();
+        let _ = engine.scan(job, 0, warmup_tries, &warmup_ctrl)?;
+    }
+
+    let started = Instant::now();
+    let mut pos = 0u64;
+    let mut hits_found = 0usize;
+    while pos < target_tries && !control.is_cancelled() {
+        let scanned = engine.scan(job, pos, target_tries, control)?;
+        hits_found = hits_found.saturating_add(scanned.hits.len());
+        let next = scanned.next.clamp(pos, target_tries);
+        if scanned.stopped || next == pos {
+            pos = next;
+            break;
+        }
+        pos = next;
+    }
+    Ok((pos, hits_found, started.elapsed()))
+}
+
+fn cmd_bench(cli: &Cli, args: &BenchArgs, control: &Control) -> Result<()> {
+    if args.gpu_only && cli.no_gpu {
+        return Err(RecoverError::InvalidInput(
+            "--gpu-only cannot be combined with --no-gpu".to_owned(),
+        ));
+    }
+
+    let kind: LockKind = args.kind.into();
+    let mode: SpendMode = args.mode.into();
+    if !mode.allowed_for(kind.family()) {
+        return Err(RecoverError::InvalidInput(format!(
+            "benchmark mode '{mode}' is not allowed for {} ({:?} family); pass --mode fresh",
+            kind.id(),
+            kind.family()
+        )));
+    }
+    if let Some(0) = args.tries {
+        return Err(RecoverError::InvalidInput(
+            "--tries must be at least 1".to_owned(),
+        ));
+    }
+
+    let mut opts = search::Options::default();
+    if args.threads > 0 {
+        opts.threads = args.threads;
+    }
+    opts.check()?;
+
+    let gpu_session = gpu::init_gpu(cli.no_gpu);
+    let gpu_summary = gpu_session.active_summary();
+    let gpu_active = gpu_session.is_active();
+
+    let (engine, engine_label): (Box<dyn search::Engine>, String) = if args.gpu_only {
+        let Some(gpu_eng) = lygos_qsb::gpu::Gpu::registered(opts) else {
+            return Err(RecoverError::InvalidInput(format!(
+                "--gpu-only requested, but no GPU backend is active ({})",
+                gpu_session.status().label()
+            )));
+        };
+        let name = gpu_summary.unwrap_or_else(|| "GPU".to_owned());
+        (Box::new(gpu_eng), format!("{name} (GPU-only)"))
+    } else if cli.no_gpu || !gpu_active {
+        (
+            Box::new(search::Cpu(opts)),
+            format!("CPU ({} threads)", opts.threads),
+        )
+    } else {
+        let name = gpu_summary.unwrap_or_else(|| "GPU".to_owned());
+        (
+            lygos_qsb::gpu::engine(opts),
+            format!("CPU ({} threads) + {name}", opts.threads),
+        )
+    };
+
+    let job = build_bench_job(kind, mode)?;
+    let default_tries: u64 = if gpu_active && mode == SpendMode::TwoLevel {
+        1 << 27
+    } else if gpu_active {
+        1 << 24
+    } else if mode == SpendMode::TwoLevel {
+        1 << 23
+    } else {
+        1 << 21
+    };
+    let target_tries = args.tries.unwrap_or(default_tries).min(job.space());
+    let (tries, hits_found, elapsed) =
+        run_bench_scan(engine.as_ref(), &job, target_tries, control)?;
+    drop(gpu_session);
+
+    let duration_micros = u64::try_from(elapsed.as_micros())
+        .unwrap_or(u64::MAX)
+        .max(1);
+    let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+    let tries_per_sec = u64::try_from(
+        u128::from(tries)
+            .saturating_mul(1_000_000)
+            .checked_div(u128::from(duration_micros))
+            .unwrap_or(0),
+    )
+    .unwrap_or(u64::MAX);
+
+    let report = BenchReport {
+        kind,
+        mode: mode.id().to_owned(),
+        engine: engine_label,
+        threads: if args.gpu_only { 0 } else { opts.threads },
+        gpu_only: args.gpu_only,
+        tries,
+        elapsed_ms,
+        tries_per_sec,
+        hits_found,
+    };
+
+    render_bench_report(&report, cli.json, cli.stdout_style())
+}
+
+fn render_bench_report(report: &BenchReport, as_json: bool, style: Style) -> Result<()> {
+    if as_json {
+        return print_json(report);
+    }
+    println!(
+        "{}  {}",
+        style.white_bold("pqsb-recover bench"),
+        style.bold(report.kind.id()),
+    );
+    println!("{}{}", label_col(style, "Mode:", 14), report.mode);
+    println!("{}{}", label_col(style, "Engine:", 14), report.engine);
+    println!(
+        "{}{}",
+        label_col(style, "Tries:", 14),
+        ui::format_sats_commas(report.tries)
+    );
+    println!(
+        "{}{} ms",
+        label_col(style, "Elapsed:", 14),
+        ui::format_sats_commas(report.elapsed_ms)
+    );
+    println!(
+        "{}{}",
+        label_col(style, "Throughput:", 14),
+        style.green_bold(&format_tries_per_sec(report.tries_per_sec))
+    );
     Ok(())
 }
 
@@ -1881,9 +2156,8 @@ fn check_lean_certificates(network: Network) -> DoctorCheck {
     let test_key = [0u8; 32];
     let certified_kinds = [
         LockKind::Tags79H256Turbo,
+        LockKind::Tags85H256,
         LockKind::Tags87H256,
-        LockKind::Tags80V2,
-        LockKind::Tags87,
         LockKind::Tags80,
         LockKind::Pins80,
     ];
@@ -2124,6 +2398,7 @@ fn build_spend_request(
         fee_sats: args.fee_sats,
         target_blocks: args.target_blocks,
         mode,
+        truc: args.truc,
         vout_filter,
         threads: args.threads,
         no_gpu: cli.no_gpu,
@@ -2312,9 +2587,10 @@ fn print_saved_spend_summary(
     if result.kind.family() == Family::Legacy {
         println!(
             "  {}",
-            style.dim(
-                "Note: legacy-124 is a nonstandard bare script (add --slipstream-url / --slipstream-api-key-env for MARA Slipstream)."
-            )
+            style.dim(&format!(
+                "Note: {} is a nonstandard bare script (add --slipstream-url / --slipstream-api-key-env for MARA Slipstream).",
+                result.kind.id()
+            ))
         );
     }
 }
@@ -2356,8 +2632,9 @@ fn emit_spend_outputs(
         let stderr_style = cli.stderr_style();
         if result.kind.family() == Family::Legacy && !cli.quiet {
             eprintln!(
-                "\n{} legacy-124 spends are nonstandard (~10 KB bare script) and cannot be broadcast via Sparrow/Nunchuk P2P; submit to a miner via signed.json / MARA Slipstream.",
+                "\n{} {} spends are nonstandard (~10 KB bare script) and cannot be broadcast via Sparrow/Nunchuk P2P; submit to a miner via signed.json / MARA Slipstream.",
                 stderr_style.yellow_bold("WARNING:"),
+                result.kind.id(),
             );
         }
         let raw_bytes = hex::decode(&result.raw_tx_hex).map_err(|e| {
@@ -2597,9 +2874,10 @@ fn build_broadcast_transport(
                 false,
             )?
             .ok_or_else(|| {
-                RecoverError::InvalidInput(
-                    "broadcasting a legacy-124 spend requires a Slipstream relay".to_owned(),
-                )
+                RecoverError::InvalidInput(format!(
+                    "broadcasting a {} spend requires a Slipstream relay",
+                    kind.id()
+                ))
             })?;
             relay.verify_chain()?;
             Ok(BroadcastTransport::Slipstream(relay))
@@ -2677,7 +2955,7 @@ fn cmd_broadcast(cli: &Cli, args: &BroadcastArgs) -> Result<()> {
         && (args.slipstream_url.is_some() || args.slipstream_api_key_env.is_some())
     {
         return Err(RecoverError::InvalidInput(format!(
-            "--slipstream-url and --slipstream-api-key-env apply only to legacy-124 spends, not {}",
+            "--slipstream-url and --slipstream-api-key-env apply only to legacy-124 / legacy-124-h256 spends, not {}",
             kind.id()
         )));
     }
@@ -2813,7 +3091,7 @@ fn build_file_broadcast_transports(
 
     if !has_legacy && (args.slipstream_url.is_some() || args.slipstream_api_key_env.is_some()) {
         return Err(RecoverError::InvalidInput(
-            "--slipstream-url and --slipstream-api-key-env apply only to legacy-124 spends, but the signed spend file contains no legacy-124 entries"
+            "--slipstream-url and --slipstream-api-key-env apply only to legacy-124 / legacy-124-h256 spends, but the signed spend file contains no legacy entries"
                 .to_owned(),
         ));
     }
@@ -3084,6 +3362,9 @@ fn format_broadcast_review(
         let sats = out.value.to_sat();
         if sats == 0 && out.script_pubkey.is_op_return() {
             op_return_count = op_return_count.saturating_add(1);
+        } else if lygos_qsb::truc::is_p2a(&out.script_pubkey) {
+            total_payment_sats = total_payment_sats.saturating_add(sats);
+            payment_outputs.push(("P2A CPFP anchor (OP_1 <0x4e73>)".to_owned(), sats));
         } else {
             let dest = Address::from_script(&out.script_pubkey, network.address_network())
                 .map_or_else(
@@ -3744,7 +4025,7 @@ fn print_scan_next_steps(report: &ScanReport, watch_file: Option<&Path>, style: 
     } else {
         let mut saw_legacy = false;
         for vault in funded {
-            if vault.kind == LockKind::Legacy124 {
+            if vault.kind.family() == Family::Legacy {
                 saw_legacy = true;
             }
             println!(
@@ -3757,7 +4038,7 @@ fn print_scan_next_steps(report: &ScanReport, watch_file: Option<&Path>, style: 
             println!(
                 "  {}",
                 style.dim(
-                    "Tip: legacy-124 is a nonstandard bare script (uses MARA Slipstream relay; pass --dry-run to export raw tx hex without broadcasting)."
+                    "Tip: legacy-124 / legacy-124-h256 are nonstandard bare scripts (use MARA Slipstream relay; pass --dry-run to export raw tx hex without broadcasting)."
                 )
             );
         }
@@ -3836,7 +4117,14 @@ fn print_verified_tx(report: &VerifiedTxReport, style: Style) {
     println!(
         "{}{}",
         label_col(style, "Spend mode:", 12),
-        report.spend_mode
+        if report.truc {
+            format!(
+                "{} (TRUC v3 + 240-sat P2A, SIGHASH_ALL 0x01)",
+                report.spend_mode
+            )
+        } else {
+            report.spend_mode.clone()
+        }
     );
 }
 
@@ -3871,6 +4159,13 @@ pub(crate) fn print_spend_result_styled(result: &SpendResult, style: Style) {
             ui::format_sats_btc(result.change_sats)
         );
     }
+    if result.p2a_anchor_sats > 0 {
+        println!(
+            "{}{} (TRUC v3 CPFP anchor)",
+            label_col(style, "P2A anchor:", 15),
+            ui::format_sats_btc(result.p2a_anchor_sats)
+        );
+    }
     println!(
         "{}{}",
         label_col(style, "Fee:", 15),
@@ -3884,7 +4179,11 @@ pub(crate) fn print_spend_result_styled(result: &SpendResult, style: Style) {
     println!(
         "{}{}",
         label_col(style, "Spend mode:", 15),
-        result.spend_mode
+        if result.truc {
+            format!("{} (TRUC v3 + 240-sat P2A)", result.spend_mode)
+        } else {
+            result.spend_mode.clone()
+        }
     );
 
     let dur = ui::format_duration(result.elapsed_ms / 1_000);
@@ -3989,6 +4288,7 @@ mod tests {
             amount_sats: 100_000,
             fee_sats: 2_500,
             spend_mode: "fresh".to_owned(),
+            truc: false,
             search_seed_hex: RedactedSecret::new(secret_seed.to_owned()),
             checkpoint_hex: cp_hex.to_owned(),
             tries: 42_000,
@@ -4137,6 +4437,50 @@ mod tests {
         ]);
         assert!(matches!(derive_qr, Ok(Cli { command: Some(Command::Derive(a)), .. }) if a.qr));
 
+        let spend_truc = Cli::try_parse_from([
+            "pqsb-recover",
+            "spend",
+            "--kind",
+            "tags-85-h256",
+            "--index",
+            "0",
+            "--to",
+            "bc1qexample",
+            "--mode",
+            "two-level",
+            "--truc",
+        ]);
+        assert!(matches!(
+            spend_truc,
+            Ok(Cli { command: Some(Command::Spend(a)), .. }) if a.truc
+        ));
+
+        let bench_gpu = Cli::try_parse_from([
+            "pqsb-recover",
+            "bench",
+            "--kind",
+            "tags-85-h256",
+            "--mode",
+            "two-level",
+            "--gpu-only",
+            "--tries",
+            "1024",
+        ]);
+        assert!(matches!(
+            bench_gpu,
+            Ok(Cli { command: Some(Command::Bench(a)), .. }) if a.gpu_only && a.tries == Some(1024)
+        ));
+
+        let derive_legacy_h256 = Cli::try_parse_from([
+            "pqsb-recover",
+            "derive",
+            "--kind",
+            "legacy-124-h256",
+            "--index",
+            "0",
+        ]);
+        assert!(derive_legacy_h256.is_ok());
+
         let recover_offline = Cli::try_parse_from([
             "pqsb-recover",
             "recover",
@@ -4163,9 +4507,8 @@ mod tests {
         assert_eq!(check.status, CheckStatus::Pass);
         for id in [
             "tags-79-h256-turbo",
+            "tags-85-h256",
             "tags-87-h256",
-            "tags-80-v2",
-            "tags-87",
             "tags-80",
             "pins-80",
         ] {

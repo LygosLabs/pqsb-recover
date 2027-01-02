@@ -123,6 +123,7 @@ struct InstanceFns {
     PFN_vkDestroyInstance destroyInstance{};
     PFN_vkEnumeratePhysicalDevices enumeratePhysicalDevices{};
     PFN_vkGetPhysicalDeviceProperties getPhysicalDeviceProperties{};
+    PFN_vkGetPhysicalDeviceProperties2 getPhysicalDeviceProperties2{};
     PFN_vkGetPhysicalDeviceQueueFamilyProperties getPhysicalDeviceQueueFamilyProperties{};
     PFN_vkGetPhysicalDeviceMemoryProperties getPhysicalDeviceMemoryProperties{};
     PFN_vkCreateDevice createDevice{};
@@ -139,6 +140,8 @@ struct InstanceFns {
         LOAD_INST(createDevice, vkCreateDevice);
         LOAD_INST(getDeviceProcAddr, vkGetDeviceProcAddr);
 #undef LOAD_INST
+        getPhysicalDeviceProperties2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+            gipa(inst, "vkGetPhysicalDeviceProperties2"));
         return true;
     }
 };
@@ -399,12 +402,17 @@ struct Engine : std::enable_shared_from_this<Engine> {
         uint32_t shmMode;
         uint32_t imadDualIssue;
         uint32_t passMode;
+        uint32_t rollPass;
+        uint32_t mobileL1I;
+        uint32_t subgroupBallot;
 
         bool operator==(const PipelineKey& o) const {
             return mode == o.mode && spec == o.spec && o0 == o.o0 && o1 == o.o1 &&
                    topo == o.topo && dual52 == o.dual52 && localX == o.localX &&
                    stride == o.stride && shmMode == o.shmMode &&
-                   imadDualIssue == o.imadDualIssue && passMode == o.passMode;
+                   imadDualIssue == o.imadDualIssue && passMode == o.passMode &&
+                   rollPass == o.rollPass && mobileL1I == o.mobileL1I &&
+                   subgroupBallot == o.subgroupBallot;
         }
     };
     struct CachedPipeline {
@@ -415,6 +423,7 @@ struct Engine : std::enable_shared_from_this<Engine> {
         uint32_t o0;
         uint32_t o1;
         uint32_t topo;
+        bool narrowWindow;
     };
 
     InstanceFns inst{};
@@ -439,6 +448,7 @@ struct Engine : std::enable_shared_from_this<Engine> {
     uint32_t candCap{0};
     bool candDirty{false};
     bool isNvidia{false};
+    bool hasSubgroupBallot{false};
     uint32_t maxWorkGroupCountX{65535u};
     uint32_t dual52LocalX{64u};
     uint32_t dual52PassLocalX{64u};
@@ -609,6 +619,20 @@ struct Engine : std::enable_shared_from_this<Engine> {
                 std::memcpy(name, cand.props.deviceName, sizeof(name));
                 name[sizeof(name) - 1] = '\0';
                 isNvidia = (cand.props.vendorID == nvidiaVendorId);
+                hasSubgroupBallot = false;
+                if (inst.getPhysicalDeviceProperties2) {
+                    VkPhysicalDeviceSubgroupProperties subgroupProps{
+                        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+                    VkPhysicalDeviceProperties2 props2{
+                        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+                    props2.pNext = &subgroupProps;
+                    inst.getPhysicalDeviceProperties2(cand.phys, &props2);
+                    constexpr VkSubgroupFeatureFlags wantSubgroupOps =
+                        VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT;
+                    hasSubgroupBallot =
+                        (subgroupProps.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0 &&
+                        (subgroupProps.supportedOperations & wantSubgroupOps) == wantSubgroupOps;
+                }
                 maxWorkGroupCountX = std::max<uint32_t>(1u, cand.props.limits.maxComputeWorkGroupCount[0]);
                 const uint32_t maxLocalX = std::min(
                     cand.props.limits.maxComputeWorkGroupInvocations,
@@ -735,8 +759,21 @@ struct Engine : std::enable_shared_from_this<Engine> {
     // can discard the other modes' loads, branches and SHA rounds. All of them are built
     // before registration: a compiler that stalls or crashes must not do it while signing.
     bool build(uint32_t mode) {
-        VkSpecializationMapEntry entry{0, 0, sizeof(mode)};
-        VkSpecializationInfo specialization{1, &entry, sizeof(mode), &mode};
+        struct BaseSpecData {
+            uint32_t mode;
+            uint32_t subgroupBallot;
+        };
+        const BaseSpecData data{mode, hasSubgroupBallot ? 1u : 0u};
+        const VkSpecializationMapEntry entries[] = {
+            {0u,  static_cast<uint32_t>(offsetof(BaseSpecData, mode)),           sizeof(uint32_t)},
+            {21u, static_cast<uint32_t>(offsetof(BaseSpecData, subgroupBallot)), sizeof(uint32_t)},
+        };
+        const VkSpecializationInfo specialization{
+            static_cast<uint32_t>(sizeof(entries) / sizeof(entries[0])),
+            entries,
+            sizeof(data),
+            &data,
+        };
         VkComputePipelineCreateInfo compute{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
         compute.layout = pipelineLayout;
         compute.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -760,24 +797,31 @@ struct Engine : std::enable_shared_from_this<Engine> {
             uint32_t shmMode;
             uint32_t imadDualIssue;
             uint32_t passMode;
+            uint32_t rollPass;
+            uint32_t mobileL1I;
+            uint32_t subgroupBallot;
         };
         const SpecData data{
             key.mode, key.spec, key.o0, key.topo, key.o1,
             key.localX, key.dual52, key.stride, key.shmMode,
-            key.imadDualIssue, key.passMode,
+            key.imadDualIssue, key.passMode, key.rollPass,
+            key.mobileL1I, key.subgroupBallot,
         };
         const VkSpecializationMapEntry entries[] = {
-            {0u,  static_cast<uint32_t>(offsetof(SpecData, mode)),          sizeof(uint32_t)},
-            {1u,  static_cast<uint32_t>(offsetof(SpecData, spec)),          sizeof(uint32_t)},
-            {2u,  static_cast<uint32_t>(offsetof(SpecData, o0)),            sizeof(uint32_t)},
-            {3u,  static_cast<uint32_t>(offsetof(SpecData, topo)),          sizeof(uint32_t)},
-            {12u, static_cast<uint32_t>(offsetof(SpecData, o1)),            sizeof(uint32_t)},
-            {13u, static_cast<uint32_t>(offsetof(SpecData, localX)),        sizeof(uint32_t)},
-            {14u, static_cast<uint32_t>(offsetof(SpecData, dual52)),        sizeof(uint32_t)},
-            {15u, static_cast<uint32_t>(offsetof(SpecData, stride)),        sizeof(uint32_t)},
-            {16u, static_cast<uint32_t>(offsetof(SpecData, shmMode)),       sizeof(uint32_t)},
-            {17u, static_cast<uint32_t>(offsetof(SpecData, imadDualIssue)), sizeof(uint32_t)},
-            {18u, static_cast<uint32_t>(offsetof(SpecData, passMode)),      sizeof(uint32_t)},
+            {0u,  static_cast<uint32_t>(offsetof(SpecData, mode)),           sizeof(uint32_t)},
+            {1u,  static_cast<uint32_t>(offsetof(SpecData, spec)),           sizeof(uint32_t)},
+            {2u,  static_cast<uint32_t>(offsetof(SpecData, o0)),             sizeof(uint32_t)},
+            {3u,  static_cast<uint32_t>(offsetof(SpecData, topo)),           sizeof(uint32_t)},
+            {12u, static_cast<uint32_t>(offsetof(SpecData, o1)),             sizeof(uint32_t)},
+            {13u, static_cast<uint32_t>(offsetof(SpecData, localX)),         sizeof(uint32_t)},
+            {14u, static_cast<uint32_t>(offsetof(SpecData, dual52)),         sizeof(uint32_t)},
+            {15u, static_cast<uint32_t>(offsetof(SpecData, stride)),         sizeof(uint32_t)},
+            {16u, static_cast<uint32_t>(offsetof(SpecData, shmMode)),        sizeof(uint32_t)},
+            {17u, static_cast<uint32_t>(offsetof(SpecData, imadDualIssue)),  sizeof(uint32_t)},
+            {18u, static_cast<uint32_t>(offsetof(SpecData, passMode)),       sizeof(uint32_t)},
+            {19u, static_cast<uint32_t>(offsetof(SpecData, rollPass)),       sizeof(uint32_t)},
+            {20u, static_cast<uint32_t>(offsetof(SpecData, mobileL1I)),      sizeof(uint32_t)},
+            {21u, static_cast<uint32_t>(offsetof(SpecData, subgroupBallot)), sizeof(uint32_t)},
         };
         const VkSpecializationInfo specialization{
             static_cast<uint32_t>(sizeof(entries) / sizeof(entries[0])),
@@ -858,7 +902,16 @@ struct Engine : std::enable_shared_from_this<Engine> {
                    static_cast<uint64_t>(wordsW) + 16ULL <= static_cast<uint64_t>(tableWords);
         };
         if (!isDual52Desc(d1) || !isDual52Desc(d2)) return false;
-        outShape = Dual52Shape{o0, o1, topo};
+        const uint32_t winOffBytes = readU32(r.table, 8);
+        bool narrowWindow = false;
+        if ((winOffBytes & 3u) == 0u) {
+            const size_t boundHiIdx =
+                static_cast<size_t>(winOffBytes >> 2) + 16u * static_cast<size_t>(o0) + 7u;
+            if (boundHiIdx < jobWords) {
+                narrowWindow = (readU32(r.job, boundHiIdx) <= 0x0001ffffu);
+            }
+        }
+        outShape = Dual52Shape{o0, o1, topo, narrowWindow};
         return true;
     }
 
@@ -1059,11 +1112,14 @@ struct Engine : std::enable_shared_from_this<Engine> {
         Dual52Shape shape{};
         if (detectDual52(r, shape)) {
             const uint32_t imad = isNvidia ? 1u : 0u;
-            if (candCap > 0u && candBuffer != VK_NULL_HANDLE) {
+            const uint32_t ballot = hasSubgroupBallot ? 1u : 0u;
+            if (shape.narrowWindow && candCap > 0u && candBuffer != VK_NULL_HANDLE) {
                 const PipelineKey p1Key{
-                    5u, 1u, shape.o0, shape.o1, shape.topo, 1u, dual52PassLocalX, dual52Stride, 0u, imad, 1u};
+                    5u, 1u, shape.o0, shape.o1, shape.topo, 1u, dual52PassLocalX, dual52Stride,
+                    0u, imad, 1u, 1u, 0u, ballot};
                 const PipelineKey p2Key{
-                    5u, 1u, shape.o0, shape.o1, shape.topo, 1u, dual52PassLocalX, dual52Stride, 0u, 0u, 2u};
+                    5u, 1u, shape.o0, shape.o1, shape.topo, 1u, dual52PassLocalX, dual52Stride,
+                    0u, 0u, 2u, 1u, 0u, ballot};
                 VkPipeline p1 = getSpecializedPipeline(p1Key);
                 VkPipeline p2 = p1 ? getSpecializedPipeline(p2Key) : VK_NULL_HANDLE;
                 if (p1 && p2) {
@@ -1076,7 +1132,8 @@ struct Engine : std::enable_shared_from_this<Engine> {
             }
             if (!twoPass) {
                 const PipelineKey singleKey{
-                    5u, 1u, shape.o0, shape.o1, shape.topo, 1u, dual52LocalX, dual52Stride, 0u, imad, 0u};
+                    5u, 1u, shape.o0, shape.o1, shape.topo, 1u, dual52LocalX, dual52Stride,
+                    0u, imad, 0u, 1u, 0u, ballot};
                 if (VkPipeline specialized = getSpecializedPipeline(singleKey)) {
                     pipeline = specialized;
                     triesPerGroup = singleKey.localX * singleKey.stride;
@@ -1104,7 +1161,10 @@ struct Engine : std::enable_shared_from_this<Engine> {
         auto* found = reinterpret_cast<uint32_t*>(b->at(2));
         auto& rate = perMs[dual52 ? modes : r.mode];
         const uint64_t hwCap = static_cast<uint64_t>(maxWorkGroupCountX) * static_cast<uint64_t>(triesPerGroup);
-        const uint64_t maxTriesU64 = std::min<uint64_t>(maxDispatchTries, hwCap);
+        uint64_t maxTriesU64 = std::min<uint64_t>(maxDispatchTries, hwCap);
+        if (twoPass && candCap < defaultCandCap) {
+            maxTriesU64 = std::min<uint64_t>(maxTriesU64, static_cast<uint64_t>(candCap) * 128ull);
+        }
         const uint64_t alignedMaxTries = std::max<uint64_t>(
             static_cast<uint64_t>(triesPerGroup), (maxTriesU64 / triesPerGroup) * triesPerGroup);
         const uint64_t initialTries = std::min<uint64_t>(

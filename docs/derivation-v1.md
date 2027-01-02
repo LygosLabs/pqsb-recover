@@ -2,7 +2,7 @@
 
 This is the normative spec for turning the wallet's seed into every secret of a Quantum Vault on PQSB. The
 implementation lives in [`LygosLabs/lygos-qsb`](https://github.com/LygosLabs/lygos-qsb) (`src/derive.rs`, plus
-`src/tags_v2.rs`, `src/tags_87.rs`, and `src/tags_h256.rs` for the star-topology locks). The vectors in
+`src/legacy_h256.rs` and `src/tags_h256.rs` for the pure-SHA-256 locks). The vectors in
 `LygosLabs/lygos-qsb`'s `tests/vectors/pqsb-v1/vectors.json` fix it. They come from a separate Python implementation
 of this text, `tests/vectors/pqsb-v1/gen/gen_vectors.py`, which shares no code with the Rust. Restore depends on every
 rule here staying the same. A change of any kind is a new derivation version with a new label, never an edit to
@@ -70,11 +70,11 @@ vault_key = HMAC-SHA256(slip21_key, label)
 ```
 
 - `network` is `mainnet`, `testnet4`, `signet` or `regtest`. Mainnet is never `bitcoin`.
-- `kind` and `level` are the lock kind's words: `legacy` and `124` for legacy-124, `pins` and `80` for pins-80,
-  `mpins-dev` and `80` for the experimental kind mpins-80-dev (section 6b), `tags` and `80` for tags-80 (section 6c),
-  `tags-v2` and `80` for tags-80-v2, `tags-87` and `87` for tags-87, `tags-79-h256-turbo` and `79` for
-  tags-79-h256-turbo, and `tags-87-h256` and `87` for tags-87-h256 (see `LygosLabs/lygos-qsb` for the star-topology
-  cell-derivation modules). The test layouts use the level `test`.
+- `kind` and `level` are the lock kind's words: `legacy` and `124` for legacy-124, `legacy-h256` and `124` for
+  legacy-124-h256, `pins` and `80` for pins-80, `mpins-dev` and `80` for the experimental kind mpins-80-dev
+  (section 6b), `tags` and `80` for tags-80 (section 6c), `tags-79-h256-turbo` and `79` for tags-79-h256-turbo,
+  `tags-85-h256` and `85` for tags-85-h256, and `tags-87-h256` and `87` for tags-87-h256 (see `LygosLabs/lygos-qsb`
+  for the pure-SHA-256 cell-derivation modules). The test layouts use the level `test`.
 - `index` is decimal without leading zeros, `0 <= index < 2^31`. Anything else is refused.
 
 Examples: `pqsb/mainnet/legacy/124/v1/vault/0`, `pqsb/signet/pins/80/v1/vault/17`.

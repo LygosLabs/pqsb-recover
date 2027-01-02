@@ -158,6 +158,8 @@ pub struct SearchCheckpointRecord {
     pub amount_sats: u64,
     pub fee_sats: u64,
     pub spend_mode: String,
+    #[serde(default)]
+    pub truc: bool,
     pub search_seed_hex: RedactedSecret,
     pub checkpoint_hex: String,
     pub tries: u64,
@@ -178,6 +180,7 @@ impl fmt::Debug for SearchCheckpointRecord {
             .field("amount_sats", &self.amount_sats)
             .field("fee_sats", &self.fee_sats)
             .field("spend_mode", &self.spend_mode)
+            .field("truc", &self.truc)
             .field("search_seed_hex", &"<redacted>")
             .field("checkpoint_hex", &self.checkpoint_hex)
             .field("tries", &self.tries)
@@ -832,6 +835,7 @@ mod tests {
             amount_sats: 100_000,
             fee_sats: 1_000,
             spend_mode: "fresh".to_owned(),
+            truc: false,
             search_seed_hex: RedactedSecret::new("22".repeat(32)),
             checkpoint_hex: "aa".to_owned(),
             tries: 1_234,

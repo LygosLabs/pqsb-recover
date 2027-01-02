@@ -658,6 +658,7 @@ fn collect_offline_spend_request(
             fee_sats: None,
             target_blocks: 3,
             mode: spend_mode,
+            truc: false,
             vout_filter: vault.utxos.first().map(|u| (u.txid, u.vout)),
             threads: session.args.threads,
             no_gpu: session.cli.no_gpu,
@@ -988,10 +989,10 @@ fn maybe_display_offline_bbqr(
     label: &str,
     style: Style,
 ) -> Result<()> {
-    let is_legacy = kind == "legacy-124";
+    let is_legacy = LockKind::from_id(kind).is_ok_and(|k| k.family() == Family::Legacy);
     if is_legacy && !force_qr {
         eprintln!(
-            "\n{} legacy-124 spends are nonstandard and must be submitted to a miner via signed.json / MARA Slipstream rather than Sparrow/Nunchuk QR.",
+            "\n{} {kind} spends are nonstandard and must be submitted to a miner via signed.json / MARA Slipstream rather than Sparrow/Nunchuk QR.",
             style.dim("Note:"),
         );
         return Ok(());
@@ -1006,7 +1007,7 @@ fn maybe_display_offline_bbqr(
     }
     if is_legacy {
         eprintln!(
-            "\n{} legacy-124 spends are nonstandard (~10 KB bare script) and cannot be broadcast via Sparrow/Nunchuk P2P; submit to a miner via signed.json / MARA Slipstream.",
+            "\n{} {kind} spends are nonstandard (~10 KB bare script) and cannot be broadcast via Sparrow/Nunchuk P2P; submit to a miner via signed.json / MARA Slipstream.",
             style.yellow_bold("WARNING:"),
         );
     }
@@ -1060,11 +1061,14 @@ fn print_offline_wizard_summary(
             "\n{}\n  {online_cmd}",
             style.white_bold("Broadcast on the online machine (seedless):")
         );
-        if signed_spends.iter().any(|s| s.kind == "legacy-124") {
+        if signed_spends
+            .iter()
+            .any(|s| LockKind::from_id(&s.kind).is_ok_and(|k| k.family() == Family::Legacy))
+        {
             println!(
                 "  {}",
                 style.dim(
-                    "Note: includes legacy-124 nonstandard spend(s) — add --slipstream-url / --slipstream-api-key-env for MARA Slipstream."
+                    "Note: includes nonstandard legacy bare-script spend(s) — add --slipstream-url / --slipstream-api-key-env for MARA Slipstream."
                 )
             );
         }
@@ -1632,7 +1636,8 @@ fn maybe_confirm_legacy_dry_run(
         eprintln!(
             "\n{}",
             style.yellow_bold(&format!(
-                "Note: legacy-124 on {} has no default miner relay (live broadcast requires `--slipstream-url <URL>`).",
+                "Note: {} on {} has no default miner relay (live broadcast requires `--slipstream-url <URL>`).",
+                vault.kind.id(),
                 session.network.label(),
             ))
         );
@@ -1642,9 +1647,10 @@ fn maybe_confirm_legacy_dry_run(
         )? {
             eprintln!(
                 "{}",
-                style.dim(
-                    "Re-run with `--slipstream-url <URL>` to broadcast legacy-124 directly on this network."
-                )
+                style.dim(&format!(
+                    "Re-run with `--slipstream-url <URL>` to broadcast {} directly on this network.",
+                    vault.kind.id()
+                ))
             );
             return Ok(None);
         }
@@ -1723,6 +1729,7 @@ fn collect_wizard_spend_request(
         fee_sats: None,
         target_blocks: fee_choice.target_blocks,
         mode: spend_mode,
+        truc: false,
         vout_filter: vault.utxos.first().map(|u| (u.txid, u.vout)),
         threads: session.args.threads,
         no_gpu: session.cli.no_gpu,
@@ -2075,7 +2082,7 @@ fn prompt_spend_mode(family: Family, style: Style) -> Result<PromptStep<SpendMod
             eprintln!(
                 "\n{}",
                 style.yellow(
-                    "Note: legacy-124 uses 'fresh' mode and is a nonstandard bare script requiring direct-to-miner relay (MARA Slipstream) or dry-run raw tx export."
+                    "Note: legacy vaults (legacy-124 / legacy-124-h256) use 'fresh' mode and are nonstandard bare scripts requiring direct-to-miner relay (MARA Slipstream) or dry-run raw tx export."
                 )
             );
             Ok(PromptStep::Value(SpendMode::Fresh))

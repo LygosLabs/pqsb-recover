@@ -1,6 +1,6 @@
 # Air-Gapped Recovery on Tails & Live USBs
 
-This runbook describes the complete, seed-isolated recovery procedure for Lygos PQSB Quantum Vaults using a stateless Linux Live USB (**Tails 6.x** or comparable offline Linux environment) and the static `x86_64-unknown-linux-musl` build of `pqsb-recover` (`v0.6.1`).
+This runbook describes the complete, seed-isolated recovery procedure for Lygos PQSB Quantum Vaults using a stateless Linux Live USB (**Tails 6.x** or comparable offline Linux environment) and the static `x86_64-unknown-linux-musl` build of `pqsb-recover` (`v0.7.0`).
 
 Your BIP-39 mnemonic and optional BIP-39 passphrase **never touch an internet-connected machine**. Only public descriptors, public chain UTXO payloads, and final signed transactions cross the air gap.
 
@@ -20,7 +20,7 @@ Your BIP-39 mnemonic and optional BIP-39 passphrase **never touch an internet-co
 
 Standard Linux binaries (`x86_64-unknown-linux-gnu`) link dynamically against the build host's `glibc` (`libc.so.6`). Running a binary compiled on a newer Ubuntu runner inside Tails 6.x (Debian 12 Bookworm) or older Live USBs often fails immediately with `GLIBC_2.38 not found`.
 
-The `pqsb-recover-v0.6.1-x86_64-unknown-linux-musl.tar.gz` release archive contains a **fully statically linked `musl` executable**:
+The `pqsb-recover-v0.7.0-x86_64-unknown-linux-musl.tar.gz` release archive contains a **fully statically linked `musl` executable**:
 
 - **Zero shared library dependencies:** Verified in CI and release builds (`statically linked` / `static-pie linked`), with no `libc.so.6`, `libgcc_s`, or `libvulkan` dynamic dependency.
 - **Drop-in compatibility:** Runs identically on **Tails 6.x**, **Debian 12**, **Ubuntu 22.04+**, **Alpine Linux**, and minimal recovery initramfs environments.
@@ -34,10 +34,10 @@ Perform all downloads and cryptographic checks on the **online machine** before 
 
 ### 2.1 Download release archive and checksums
 
-Download `pqsb-recover-v0.6.1-x86_64-unknown-linux-musl.tar.gz` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/LygosLabs/pqsb-recover/releases/tag/v0.6.1):
+Download `pqsb-recover-v0.7.0-x86_64-unknown-linux-musl.tar.gz` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/LygosLabs/pqsb-recover/releases/tag/v0.7.0):
 
 ```bash
-VERSION=v0.6.1
+VERSION=v0.7.0
 BASE="https://github.com/LygosLabs/pqsb-recover/releases/download/${VERSION}"
 
 curl -fsSLO "${BASE}/pqsb-recover-${VERSION}-x86_64-unknown-linux-musl.tar.gz"
@@ -53,7 +53,7 @@ sha256sum -c --ignore-missing SHA256SUMS.txt
 Confirm the output reads:
 
 ```text
-pqsb-recover-v0.6.1-x86_64-unknown-linux-musl.tar.gz: OK
+pqsb-recover-v0.7.0-x86_64-unknown-linux-musl.tar.gz: OK
 ```
 
 ### 2.3 Verify cryptographic GitHub Build Provenance Attestation
@@ -61,7 +61,7 @@ pqsb-recover-v0.6.1-x86_64-unknown-linux-musl.tar.gz: OK
 Every official `pqsb-recover` release publishes Sigstore-backed SLSA build provenance attestations bound to the `LygosLabs/pqsb-recover` release workflow. Verify the archive with the GitHub CLI (`gh`):
 
 ```bash
-gh attestation verify pqsb-recover-v0.6.1-x86_64-unknown-linux-musl.tar.gz \
+gh attestation verify pqsb-recover-v0.7.0-x86_64-unknown-linux-musl.tar.gz \
   --repo LygosLabs/pqsb-recover
 ```
 
@@ -70,8 +70,8 @@ Confirm `Verification succeeded!` and check that the reported repository (`Lygos
 ### 2.4 Extract and stage onto the Transfer USB
 
 ```bash
-tar -xzf pqsb-recover-v0.6.1-x86_64-unknown-linux-musl.tar.gz
-sha256sum pqsb-recover-v0.6.1-x86_64-unknown-linux-musl/pqsb-recover
+tar -xzf pqsb-recover-v0.7.0-x86_64-unknown-linux-musl.tar.gz
+sha256sum pqsb-recover-v0.7.0-x86_64-unknown-linux-musl/pqsb-recover
 ```
 
 Record the binary's SHA-256 digest (you will re-check it on Tails), copy `pqsb-recover` onto the clean **Transfer USB (`TRANSFER`)**, keep a copy on the online machine for Pass 2 and Broadcast, and safely eject `TRANSFER`.
@@ -125,7 +125,7 @@ Record the binary's SHA-256 digest (you will re-check it on Tails), copy `pqsb-r
    ```
 
    Verify that:
-   - Lean byte-certificates pass for all six certified SegWit kinds (`tags-79-h256-turbo`, `tags-87-h256`, `tags-80-v2`, `tags-87`, `tags-80`, and `pins-80`).
+   - Lean byte-certificates pass for all five certified SegWit kinds (`tags-79-h256-turbo`, `tags-85-h256`, `tags-87-h256`, `tags-80`, and `pins-80`).
    - CPU SHA-256 acceleration (`x86-64 SHA-NI` or portable fallback) is reported.
    - Ledger permissions check passes (`0600` on existing `pqsb-state.json`, or clean path if first run).
 
@@ -140,7 +140,7 @@ Record the binary's SHA-256 digest (you will re-check it on Tails), copy `pqsb-r
    - Enter your BIP-39 mnemonic and optional BIP-39 passphrase at the hidden prompt.
    - **Check the printed 8-hex-character BIP-32 master fingerprint** against your wallet backup (Coldcard, Sparrow, SeedSigner, Ledger, or Bitcoin Core) to catch seed or passphrase typos immediately.
    - Increase `--count` (for example `--count 50`) if you created more than 20 vaults of a given kind.
-   - `watch.json` contains **only public data** (`kind`, `index`, `address`, `script_pubkey_hex`, `script_hash`) across all eight vault kinds (`tags-79-h256-turbo`, `tags-87-h256`, `tags-80-v2`, `tags-87`, `tags-80`, `pins-80`, `mpins-80-dev`, `legacy-124`).
+   - `watch.json` contains **only public data** (`kind`, `index`, `address`, `script_pubkey_hex`, `script_hash`) across all eight vault kinds (`tags-79-h256-turbo`, `tags-85-h256`, `tags-87-h256`, `tags-80`, `pins-80`, `mpins-80-dev`, `legacy-124-h256`, `legacy-124`).
 
 6. Flush writes and unmount `TRANSFER` (`sync`, then safely eject `TRANSFER` in Files/Disks). **Leave `OFFLINE_STATE` offline.** Move `TRANSFER` to the online machine.
 
@@ -268,7 +268,7 @@ If using Option A (USB file), safely eject `TRANSFER` and move it to the online 
 Verify that `sha256sum signed.json` on the online machine matches the checksum recorded on Tails, then run seedless `broadcast --file`:
 
 ```bash
-# Standard SegWit vaults (tags-79-h256-turbo, tags-87-h256, tags-80-v2, tags-87, tags-80, pins-80, mpins-80-dev) via default Esplora
+# Standard SegWit vaults (tags-79-h256-turbo, tags-85-h256, tags-87-h256, tags-80, pins-80, mpins-80-dev) via default Esplora
 ./pqsb-recover broadcast --file signed.json
 
 # Or via your own Esplora / Bitcoin Core node
@@ -276,7 +276,7 @@ Verify that `sha256sum signed.json` on the online machine matches the checksum r
 ./pqsb-recover --rpc-url http://127.0.0.1:8332 --rpc-cookie ~/.bitcoin/.cookie broadcast --file signed.json
 ```
 
-For **Enhanced (`legacy-124`)** vaults (nonstandard ~10 KB bare legacy script requiring direct-to-miner submission):
+For **Enhanced (`legacy-124-h256` / `legacy-124`)** vaults (nonstandard ~10 KB bare legacy script requiring direct-to-miner submission):
 
 ```bash
 export SLIPSTREAM_API_KEY="your-api-key"

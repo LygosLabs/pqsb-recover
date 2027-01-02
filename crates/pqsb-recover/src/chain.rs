@@ -1,5 +1,5 @@
 //! Chain backends (Esplora HTTP and Bitcoin Core JSON-RPC) and the direct-to-miner
-//! Slipstream relay for nonstandard `legacy-124` Quantum Vault spends.
+//! Slipstream relay for nonstandard bare legacy (`legacy-124` / `legacy-124-h256`) Quantum Vault spends.
 
 #![allow(
     clippy::module_name_repetitions,
@@ -1201,7 +1201,7 @@ impl ChainBackend for BitcoinRpcBackend {
 }
 
 // ---------------------------------------------------------------------------
-// Direct-to-miner Slipstream relay (nonstandard legacy-124 transactions)
+// Direct-to-miner Slipstream relay (nonstandard legacy-124 / legacy-124-h256 transactions)
 // ---------------------------------------------------------------------------
 
 #[derive(Deserialize)]
@@ -1218,7 +1218,7 @@ struct SlipstreamRates {
 }
 
 /// Direct-to-miner submission relay (MARA Slipstream / Teststream or a compatible
-/// custom relay) for nonstandard `legacy-124` Quantum Vault transactions.
+/// custom relay) for nonstandard bare legacy (`legacy-124` / `legacy-124-h256`) Quantum Vault transactions.
 pub struct SlipstreamRelay {
     origin: String,
     network: Network,

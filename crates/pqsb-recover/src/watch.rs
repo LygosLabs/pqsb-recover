@@ -571,17 +571,29 @@ fn verify_signed_spend_entry(
 
 /// Independently verifies a derived lock against the Lean-proven script bytes when available.
 ///
-/// For all Lean-certified SegWit lock kinds (`tags-79-h256-turbo`, `tags-87-h256`, `tags-80-v2`,
-/// `tags-87`, `tags-80`, and `pins-80`), this rebuilds the witnessScript via [`lygos_qsb::proven`],
+/// For all Lean-certified SegWit lock kinds (`tags-79-h256-turbo`, `tags-85-h256`, `tags-87-h256`,
+/// `tags-80`, and `pins-80`), this rebuilds the witnessScript via [`lygos_qsb::proven`],
 /// enforces zero-RIPEMD on `tags-*-h256`, checks exact byte-for-byte equality with the lock's
 /// `script`, checks [`lygos_qsb::proven::p2wsh`] equality with `script_pubkey()`, and cross-checks
-/// `proven_script_pubkey()`. Any mismatch fails closed with [`RecoverError::SafetyCheck`].
+/// `proven_script_pubkey()`. For `legacy-124-h256`, enforces zero-RIPEMD/SHA-1 via
+/// [`lygos_qsb::legacy_h256::assert_zero_ripemd_sha1`]. Any mismatch fails closed with
+/// [`RecoverError::SafetyCheck`].
 ///
-/// Returns `Ok(true)` if Lean-proven byte verification succeeded, or `Ok(false)` for kinds
-/// without a Lean script certificate (`legacy-124`, `mpins-80-dev`).
+/// Returns `Ok(true)` if Lean-proven P2WSH byte verification succeeded, or `Ok(false)` for kinds
+/// without a Lean P2WSH script certificate (`legacy-124`, `legacy-124-h256`, `mpins-80-dev`).
 pub fn verify_lean_cert(lock: &VaultLock) -> Result<bool> {
     match lock {
         VaultLock::Legacy(_) => Ok(false),
+        VaultLock::LegacyH256(legacy_h256) => {
+            lygos_qsb::legacy_h256::assert_zero_ripemd_sha1(&legacy_h256.public().script).map_err(
+                |e| {
+                    RecoverError::SafetyCheck(format!(
+                        "legacy-124-h256 zero-RIPEMD/SHA-1 check failed: {e}"
+                    ))
+                },
+            )?;
+            Ok(false)
+        }
         VaultLock::Pins(pins_lock) => {
             let public = pins_lock.public();
             match public.layout.rule {
@@ -599,48 +611,13 @@ pub fn verify_lean_cert(lock: &VaultLock) -> Result<bool> {
                 PinRule::Multi => Ok(false),
             }
         }
-        VaultLock::TagsV2(v2_lock) => {
-            let public = v2_lock.public();
-            let rebuilt = proven::tags_v2_script(
-                &public.shared_coms,
-                &public.bank0_coms,
-                &public.bank1_coms,
-                &public.pubkey,
-                &public.layout.d,
-                public.layout.pad_bytes,
-                &public.pad_seed,
-            )
-            .map_err(|e| {
-                RecoverError::SafetyCheck(format!(
-                    "tags-80-v2 Lean proven script rebuild failed: {e}"
-                ))
-            })?;
-            verify_rebuilt_p2wsh(&rebuilt, &public.script, &public.script_pubkey(), || {
-                v2_lock.proven_script_pubkey()
-            })
-        }
-        VaultLock::Tags87(t87_lock) => {
-            let public = t87_lock.public();
-            let rebuilt = proven::tags_87_script(
-                &public.coms,
-                &public.pubkey,
-                &public.layout.d,
-                public.layout.pad_bytes,
-                &public.pad_seed,
-            )
-            .map_err(|e| {
-                RecoverError::SafetyCheck(format!("tags-87 Lean proven script rebuild failed: {e}"))
-            })?;
-            verify_rebuilt_p2wsh(&rebuilt, &public.script, &public.script_pubkey(), || {
-                t87_lock.proven_script_pubkey()
-            })
-        }
         VaultLock::TagsH256(h256_lock) => {
             let public = h256_lock.public();
             lygos_qsb::tags_h256::assert_zero_ripemd(&public.script).map_err(|e| {
                 RecoverError::SafetyCheck(format!("tags-h256 zero-RIPEMD check failed: {e}"))
             })?;
             let rebuilt = proven::tags_h256_script(
+                public.layout.schedule,
                 &public.coms,
                 &public.pubkey,
                 &public.layout.d,
@@ -711,9 +688,8 @@ pub fn lock_public_fields(lock: &VaultLock, network: Network) -> Result<LockPubl
 
     let (is_segwit, script_bytes_len) = match lock {
         VaultLock::Legacy(l) => (false, l.public().script.len()),
+        VaultLock::LegacyH256(l) => (false, l.public().script.len()),
         VaultLock::Pins(l) => (true, l.public().script.len()),
-        VaultLock::TagsV2(l) => (true, l.public().script.len()),
-        VaultLock::Tags87(l) => (true, l.public().script.len()),
         VaultLock::TagsH256(l) => (true, l.public().script.len()),
     };
     let address = if is_segwit {

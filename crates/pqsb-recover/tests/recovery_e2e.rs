@@ -67,7 +67,7 @@ fn derivation_matches_pqsb_v1_vectors_and_lean_certs() {
         want_lean: bool,
     }
 
-    // Pinned frozen derivation vectors across all 8 production lock kinds (matching `LygosLabs/lygos-qsb` v0.4.0).
+    // Pinned frozen derivation vectors across all 8 production lock kinds (matching `LygosLabs/lygos-qsb` v0.5.0).
     let frozen_cases: &[FrozenCase] = &[
         FrozenCase {
             kind: LockKind::Legacy124,
@@ -79,6 +79,18 @@ fn derivation_matches_pqsb_v1_vectors_and_lean_certs() {
             want_spk: None,
             want_script_bytes: 9_987,
             want_hash: "90e5ee39479039b4f074f4851769796194acca74adb34de6ee4ebcd6ba5373b8",
+            want_lean: false,
+        },
+        FrozenCase {
+            kind: LockKind::Legacy124H256,
+            network: Network::Mainnet,
+            index: 0,
+            seed_hex: SEED_0,
+            want_slip21: SLIP21_0,
+            want_label: "pqsb/mainnet/legacy-h256/124/v1/vault/0",
+            want_spk: None,
+            want_script_bytes: 9_997,
+            want_hash: "cfc202a22d6109e6fdc84eda87ca451f9ecf94f256fa14a87561848d142e30f4",
             want_lean: false,
         },
         FrozenCase {
@@ -154,39 +166,27 @@ fn derivation_matches_pqsb_v1_vectors_and_lean_certs() {
             want_lean: false,
         },
         FrozenCase {
-            kind: LockKind::Tags80V2,
-            network: Network::Mainnet,
-            index: 0,
-            seed_hex: SEED_0,
-            want_slip21: SLIP21_0,
-            want_label: "pqsb/mainnet/tags-v2/80/v1/vault/0",
-            want_spk: Some("00205cedc44e9e3db1b5464081b92877196d44fbd052756cc82226df97bc5ad38d17"),
-            want_script_bytes: 3_592,
-            want_hash: "8c064d15476a56b18436e6969d366d54049ac2cf9be08ed44996f46589542cb8",
-            want_lean: true,
-        },
-        FrozenCase {
-            kind: LockKind::Tags87,
-            network: Network::Mainnet,
-            index: 0,
-            seed_hex: SEED_0,
-            want_slip21: SLIP21_0,
-            want_label: "pqsb/mainnet/tags-87/87/v1/vault/0",
-            want_spk: Some("002011f29e7686d6d5e4d3d1278b789740a0892536628198245426f591bdd0ba6a6c"),
-            want_script_bytes: 2_103,
-            want_hash: "98d750b63ec7c2b24e2f3683f5ab4f38a8010553914d68f20203dcb9a62df239",
-            want_lean: true,
-        },
-        FrozenCase {
             kind: LockKind::Tags79H256Turbo,
             network: Network::Mainnet,
             index: 0,
             seed_hex: SEED_0,
             want_slip21: SLIP21_0,
             want_label: "pqsb/mainnet/tags-79-h256-turbo/79/v1/vault/0",
-            want_spk: Some("00200abd4c6e42d010949023b9ee4c44c9906a9b76b6c300f8c5d57efdb1e2335947"),
-            want_script_bytes: 3_111,
-            want_hash: "bc0900d6c461c86ad918bf05e82ae24945b312862b130e21c2a43c1f3bf40b55",
+            want_spk: Some("002053ab2c8408b2cc86ef7180488253df76b532bf513c6fab942306f81bf49508b0"),
+            want_script_bytes: 3_345,
+            want_hash: "667fe32fdd09a3d9cba7a48a9ff261aaea8063162353d30bda0c3a38ccd9d882",
+            want_lean: true,
+        },
+        FrozenCase {
+            kind: LockKind::Tags85H256,
+            network: Network::Mainnet,
+            index: 0,
+            seed_hex: SEED_0,
+            want_slip21: SLIP21_0,
+            want_label: "pqsb/mainnet/tags-85-h256/85/v1/vault/0",
+            want_spk: Some("0020810bc28c05985d2ceb3669b914d8048ed7129629ac5085fcc6e5443195d8a775"),
+            want_script_bytes: 3_345,
+            want_hash: "cdbe13f81cc48de04e836ad904dfd98ac632d2ae59bc247624df616e4f96227e",
             want_lean: true,
         },
         FrozenCase {
@@ -196,9 +196,9 @@ fn derivation_matches_pqsb_v1_vectors_and_lean_certs() {
             seed_hex: SEED_0,
             want_slip21: SLIP21_0,
             want_label: "pqsb/mainnet/tags-87-h256/87/v1/vault/0",
-            want_spk: Some("0020cdf9ffbb9f1a9f53a5d82ab326f351bd343f31bc2194184fe871453183d6bcbc"),
-            want_script_bytes: 3_111,
-            want_hash: "96c259767a1230eb2cdb2438e9d61efd6b3500283c84423c64aa8ee37df71fe4",
+            want_spk: Some("00201e25c59fbd6d5910daa67cbf007485b4ed0b43c0fb457fcdfbd80dbedfbe1160"),
+            want_script_bytes: 3_345,
+            want_hash: "9be832ab6a2c02577224b7704ef15cd37ac4340bc5744a69c66694865f1a8a48",
             want_lean: true,
         },
     ];
@@ -257,13 +257,13 @@ fn derivation_matches_pqsb_v1_vectors_and_lean_certs() {
     assert_ne!(abandon_empty.slip21_key(), abandon_trezor.slip21_key());
 
     for (kind, expect_lean, expect_addr, expect_script_bytes) in [
-        (LockKind::Tags79H256Turbo, true, true, 3_111usize),
-        (LockKind::Tags87H256, true, true, 3_111usize),
-        (LockKind::Tags80V2, true, true, 3_592usize),
-        (LockKind::Tags87, true, true, 2_103usize),
+        (LockKind::Tags79H256Turbo, true, true, 3_345usize),
+        (LockKind::Tags85H256, true, true, 3_345usize),
+        (LockKind::Tags87H256, true, true, 3_345usize),
         (LockKind::Tags80, true, true, 2_686usize),
         (LockKind::Pins80, true, true, 1_985usize),
         (LockKind::Mpins80Dev, false, true, 2_526usize),
+        (LockKind::Legacy124H256, false, false, 9_997usize),
         (LockKind::Legacy124, false, false, 9_987usize),
     ] {
         let info = derive_vault_info(abandon_empty.slip21_key(), Network::Mainnet, kind, 0)
@@ -488,6 +488,7 @@ fn base_spend_request(
         fee_sats,
         target_blocks: 3,
         mode,
+        truc: false,
         vout_filter: None,
         threads: 0,
         no_gpu: false,
@@ -1111,10 +1112,9 @@ fn end_to_end_spend_and_bitcoinconsensus_verification_all_kinds() {
         .expect("kind bound")
         .max(match &legacy_lock {
             VaultLock::Legacy(l) => l.public().spend_size(&[dest_spk.as_bytes()]),
-            VaultLock::Pins(_)
-            | VaultLock::TagsV2(_)
-            | VaultLock::Tags87(_)
-            | VaultLock::TagsH256(_) => unreachable!(),
+            VaultLock::LegacyH256(_) | VaultLock::Pins(_) | VaultLock::TagsH256(_) => {
+                unreachable!()
+            }
         });
     assert_eq!(legacy_spend_out.fee_sats, expected_bound * 8);
 
@@ -3112,9 +3112,8 @@ fn cli_doctor_offline_live_esplora_and_network_mismatch() {
     assert_eq!(lean_check["status"], "pass");
     assert!(lean_check["detail"].as_str().is_some_and(|d| {
         d.contains("tags-79-h256-turbo")
+            && d.contains("tags-85-h256")
             && d.contains("tags-87-h256")
-            && d.contains("tags-80-v2")
-            && d.contains("tags-87")
             && d.contains("tags-80")
             && d.contains("pins-80")
     }));
@@ -3292,6 +3291,7 @@ fn cli_status_reports_spends_checkpoints_and_strictly_redacts_secrets() {
                 amount_sats: 140_000,
                 fee_sats: 10_000,
                 spend_mode: "fresh".to_owned(),
+                truc: false,
                 search_seed_hex: RedactedSecret::new(search_seed_sentinel.to_owned()),
                 checkpoint_hex: checkpoint_hex_sentinel.to_owned(),
                 tries: 123_456,
@@ -4682,14 +4682,16 @@ fn cli_broadcast_file_reports_partial_broadcast_progress_on_failure() {
 }
 
 // ---------------------------------------------------------------------------
-// 9. New Lock Kinds (`tags-79-h256-turbo`, `tags-87-h256`, `tags-80-v2`, `tags-87`)
-//    Full Spend, EpochWidth, CLI Derive, and Bitcoin Core 26.0 Consensus E2E
+// 9. Pure-SHA-256 Lock Kinds (`tags-79-h256-turbo`, `tags-85-h256`, `tags-87-h256`,
+//    `legacy-124-h256`), TRUC v3 + 240-sat P2A, `bench`, & Core 26.0 Consensus E2E
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "test-lengths")]
 #[test]
 fn end_to_end_spend_and_consensus_verification_new_lock_kinds() {
     use lygos_qsb::spend::SpendMode;
+    use lygos_qsb::truc::{self, TrucPolicy, P2A_DUST_SATS, TRUC_VERSION};
+    use lygos_qsb::tx::SIGHASH_ALL;
     use pqsb_recover::spend::{derive_test_lock, spend_test_lock, verify_signed_test_lock_tx};
 
     let tmp = TempDir::new("spend-new-kinds");
@@ -4708,12 +4710,10 @@ fn end_to_end_spend_and_consensus_verification_new_lock_kinds() {
     for (kind, mode, index) in [
         (LockKind::Tags79H256Turbo, SpendMode::Fresh, 0u32),
         (LockKind::Tags79H256Turbo, SpendMode::TwoLevel, 1u32),
+        (LockKind::Tags85H256, SpendMode::Fresh, 0u32),
+        (LockKind::Tags85H256, SpendMode::TwoLevel, 1u32),
         (LockKind::Tags87H256, SpendMode::Fresh, 0u32),
         (LockKind::Tags87H256, SpendMode::TwoLevel, 1u32),
-        (LockKind::Tags80V2, SpendMode::Fresh, 0u32),
-        (LockKind::Tags80V2, SpendMode::TwoLevel, 1u32),
-        (LockKind::Tags87, SpendMode::Fresh, 0u32),
-        (LockKind::Tags87, SpendMode::TwoLevel, 1u32),
     ] {
         let lock = derive_test_lock(seed.slip21_key(), network, kind, index)
             .unwrap_or_else(|e| panic!("derive_test_lock({kind}, {index}): {e}"));
@@ -4734,6 +4734,8 @@ fn end_to_end_spend_and_consensus_verification_new_lock_kinds() {
             .unwrap_or_else(|e| panic!("spend_test_lock({kind}, {mode}): {e}"));
         assert!(res.broadcast, "{kind} {mode}");
         assert_eq!(res.spend_mode, mode.id(), "{kind} {mode}");
+        assert!(!res.truc, "{kind} {mode}");
+        assert_eq!(res.p2a_anchor_sats, 0, "{kind} {mode}");
         assert_eq!(res.output_sats, 238_000, "{kind} {mode}");
         assert_eq!(res.fee_sats, 12_000, "{kind} {mode}");
 
@@ -4744,6 +4746,7 @@ fn end_to_end_spend_and_consensus_verification_new_lock_kinds() {
             verify_signed_test_lock_tx(&lock, network, kind, index, &ftx, vout, &signed_tx)
                 .unwrap_or_else(|e| panic!("verify_signed_test_lock_tx({kind}, {mode}): {e}"));
         assert!(verified.verified, "{kind} {mode}");
+        assert!(!verified.truc, "{kind} {mode}");
         assert_eq!(verified.fee_sats, 12_000, "{kind} {mode}");
         assert_bitcoin_core_consensus_valid(&spk, 250_000, &signed_tx);
 
@@ -4754,6 +4757,144 @@ fn end_to_end_spend_and_consensus_verification_new_lock_kinds() {
             "expected VaultBurned on repeat spend for {kind} {mode}, got {repeat:?}"
         );
     }
+
+    // TRUC v3 + 240-sat P2A CPFP anchor spends (`Fresh` and `TwoLevel`) on `tags-85-h256`.
+    for (mode, index) in [(SpendMode::Fresh, 10u32), (SpendMode::TwoLevel, 11u32)] {
+        let lock = derive_test_lock(seed.slip21_key(), network, LockKind::Tags85H256, index)
+            .expect("derive tags-85-h256 TRUC lock");
+        let spk = lock.script_pubkey();
+        let hash = lock.script_hash();
+        let (ftx, vout) = esplora.seed_vault(&spk, &hash, &[(250_000, 0)], 0)[0].clone();
+
+        let mut req = base_spend_request(
+            LockKind::Tags85H256,
+            index,
+            dest_addr.clone(),
+            None,
+            None,
+            Some(12_000),
+            mode,
+        );
+        req.truc = true;
+        let res = spend_test_lock(&lock, &req, Some(&backend), None, &mut ledger, &control)
+            .unwrap_or_else(|e| panic!("TRUC spend_test_lock(tags-85-h256, {mode}): {e}"));
+        assert!(res.broadcast);
+        assert!(res.truc);
+        assert_eq!(res.p2a_anchor_sats, P2A_DUST_SATS);
+        assert_eq!(res.output_sats, 250_000 - 12_000 - P2A_DUST_SATS);
+        assert_eq!(res.fee_sats, 12_000);
+
+        let signed_tx: Transaction =
+            deserialize(&hex::decode(&res.raw_tx_hex).expect("hex")).expect("tx");
+        assert_eq!(signed_tx.version, TRUC_VERSION);
+        let p2a_vout = truc::find_p2a_vout(&signed_tx).expect("unique P2A anchor output");
+        assert_eq!(
+            signed_tx.output[p2a_vout as usize].value.to_sat(),
+            P2A_DUST_SATS
+        );
+        truc::check_truc_package(TrucPolicy::Core28, &signed_tx, 250_000, SIGHASH_ALL, None)
+            .expect("Core 28 TRUC policy accepts 240-sat P2A parent");
+        truc::check_truc_package(TrucPolicy::Core29, &signed_tx, 250_000, SIGHASH_ALL, None)
+            .expect("Core 29 TRUC policy accepts 240-sat P2A parent");
+
+        let verified = verify_signed_test_lock_tx(
+            &lock,
+            network,
+            LockKind::Tags85H256,
+            index,
+            &ftx,
+            vout,
+            &signed_tx,
+        )
+        .expect("verify TRUC spend");
+        assert!(verified.verified);
+        assert!(verified.truc);
+        assert_eq!(verified.fee_sats, 12_000);
+        assert_bitcoin_core_consensus_valid(&spk, 250_000, &signed_tx);
+    }
+
+    // `--truc` must be refused on non-TagsH256 kinds before grinding.
+    for bad_kind in [LockKind::Tags80, LockKind::Legacy124H256] {
+        let bad_lock =
+            derive_test_lock(seed.slip21_key(), network, bad_kind, 20).expect("bad lock");
+        let mut bad_req = base_spend_request(
+            bad_kind,
+            20,
+            dest_addr.clone(),
+            None,
+            None,
+            Some(10_000),
+            SpendMode::Fresh,
+        );
+        bad_req.truc = true;
+        let err = spend_test_lock(
+            &bad_lock,
+            &bad_req,
+            Some(&backend),
+            None,
+            &mut ledger,
+            &control,
+        )
+        .expect_err("--truc must be rejected for non-TagsH256 kinds");
+        assert!(matches!(err, RecoverError::InvalidInput(ref m) if m.contains("--truc")));
+    }
+
+    // Pure-SHA-256 `legacy-124-h256` end-to-end spend via Slipstream + Core 26.0 consensus.
+    let lh_lock = derive_test_lock(seed.slip21_key(), network, LockKind::Legacy124H256, 0)
+        .expect("derive legacy-124-h256 test lock");
+    let lh_spk = lh_lock.script_pubkey();
+    let lh_hash = lh_lock.script_hash();
+    let (lh_ftx, lh_vout) = esplora.seed_vault(&lh_spk, &lh_hash, &[(300_000, 0)], 0)[0].clone();
+    let api_key = "legacy-h256-slipstream-key";
+    let slipstream = MockSlipstreamServer::start(
+        "regtest",
+        api_key,
+        serde_json::json!(2),
+        serde_json::json!(3),
+        serde_json::json!(3),
+    );
+    let relay = SlipstreamRelay::for_network(
+        network,
+        Some(&slipstream.url()),
+        Some(Zeroizing::new(api_key.to_owned())),
+        Duration::from_secs(5),
+    )
+    .expect("slipstream relay");
+    let lh_req = base_spend_request(
+        LockKind::Legacy124H256,
+        0,
+        dest_addr,
+        None,
+        None,
+        Some(15_000),
+        SpendMode::Fresh,
+    );
+    let lh_spend = spend_test_lock(
+        &lh_lock,
+        &lh_req,
+        Some(&backend),
+        Some(&relay),
+        &mut ledger,
+        &control,
+    )
+    .expect("spend legacy-124-h256");
+    assert!(lh_spend.broadcast);
+    assert_eq!(lh_spend.spend_mode, "fresh");
+    assert_eq!(lh_spend.output_sats, 285_000);
+    let lh_tx: Transaction = deserialize(&hex::decode(&lh_spend.raw_tx_hex).expect("hex"))
+        .expect("decode legacy-h256 tx");
+    let lh_ver = verify_signed_test_lock_tx(
+        &lh_lock,
+        network,
+        LockKind::Legacy124H256,
+        0,
+        &lh_ftx,
+        lh_vout,
+        &lh_tx,
+    )
+    .expect("verify legacy-124-h256 spend");
+    assert!(lh_ver.verified);
+    assert_bitcoin_core_consensus_valid(&lh_spk, 300_000, &lh_tx);
 }
 
 #[test]
@@ -4764,13 +4905,13 @@ fn cli_derive_and_scan_all_new_lock_kinds() {
     let stdin_seed = format!("{ABANDON_MNEMONIC}\n");
 
     let new_kinds = [
-        (LockKind::Tags79H256Turbo, 3_111usize),
-        (LockKind::Tags87H256, 3_111usize),
-        (LockKind::Tags80V2, 3_592usize),
-        (LockKind::Tags87, 2_103usize),
+        (LockKind::Tags79H256Turbo, 3_345usize, true, true),
+        (LockKind::Tags85H256, 3_345usize, true, true),
+        (LockKind::Tags87H256, 3_345usize, true, true),
+        (LockKind::Legacy124H256, 9_997usize, false, false),
     ];
 
-    for (kind, expected_bytes) in new_kinds {
+    for (kind, expected_bytes, expect_lean, expect_addr) in new_kinds {
         let out = run_cli(
             &[
                 "--seed-stdin",
@@ -4797,8 +4938,8 @@ fn cli_derive_and_scan_all_new_lock_kinds() {
             serde_json::from_slice(&out.stdout).expect("parse DerivedVaultInfo");
         assert_eq!(derived.kind, kind);
         assert_eq!(derived.script_bytes, expected_bytes);
-        assert!(derived.lean_cert_verified, "{kind} must verify Lean cert");
-        assert!(derived.address.is_some());
+        assert_eq!(derived.lean_cert_verified, expect_lean, "{kind}");
+        assert_eq!(derived.address.is_some(), expect_addr, "{kind}");
 
         let spk = hex::decode(&derived.script_pubkey_hex).expect("spk hex");
         esplora.seed_vault(&spk, &derived.script_hash, &[(180_000, 0)], 0);
@@ -4822,7 +4963,7 @@ fn cli_derive_and_scan_all_new_lock_kinds() {
     )
     .expect("scan all 8 kinds");
     assert_eq!(report.vaults.len(), 4);
-    for (kind, _) in new_kinds {
+    for (kind, _, _, _) in new_kinds {
         assert!(
             report
                 .vaults
@@ -4834,8 +4975,10 @@ fn cli_derive_and_scan_all_new_lock_kinds() {
 }
 
 #[test]
-fn production_tags_79_h256_turbo_two_level_spend_and_consensus() {
+fn production_tags_79_h256_turbo_two_level_spend_and_truc_consensus() {
     use lygos_qsb::spend::SpendMode;
+    use lygos_qsb::truc::{self, TrucPolicy, P2A_DUST_SATS, TRUC_VERSION};
+    use lygos_qsb::tx::SIGHASH_ALL;
     use pqsb_recover::spend::{spend_vault, verify_signed_tx, SpendRequest};
 
     let tmp = TempDir::new("prod-turbo-79");
@@ -4846,10 +4989,11 @@ fn production_tags_79_h256_turbo_two_level_spend_and_consensus() {
     let esplora = MockEsploraServer::start(GENESIS_REGTEST);
     let backend = EsploraBackend::new(&esplora.url(), Duration::from_secs(5)).expect("backend");
 
+    // 1. Standard v2 production `tags-79-h256-turbo` (W1a N=91, 3,345 B) spend.
     let info = derive_vault_info(seed.slip21_key(), network, LockKind::Tags79H256Turbo, 0)
         .expect("derive production tags-79-h256-turbo");
     assert!(info.lean_cert_verified);
-    assert_eq!(info.script_bytes, 3_111);
+    assert_eq!(info.script_bytes, 3_345);
 
     let spk = hex::decode(&info.script_pubkey_hex).expect("spk hex");
     let (ftx, vout) = esplora.seed_vault(&spk, &info.script_hash, &[(300_000, 0)], 0)[0].clone();
@@ -4859,13 +5003,14 @@ fn production_tags_79_h256_turbo_two_level_spend_and_consensus() {
         network,
         kind: LockKind::Tags79H256Turbo,
         index: 0,
-        destination: dest_addr,
+        destination: dest_addr.clone(),
         change_address: None,
         send_sats: None,
         fee_rate_sat_vb: None,
         fee_sats: Some(15_000),
         target_blocks: 3,
         mode: SpendMode::TwoLevel,
+        truc: false,
         vout_filter: None,
         threads: 0,
         no_gpu: false,
@@ -4888,6 +5033,7 @@ fn production_tags_79_h256_turbo_two_level_spend_and_consensus() {
     )
     .expect("spend real production tags-79-h256-turbo in two-level mode");
     assert!(res.broadcast);
+    assert!(!res.truc);
     assert_eq!(res.spend_mode, "two-level");
     assert_eq!(res.output_sats, 285_000);
     assert_eq!(res.fee_sats, 15_000);
@@ -4905,6 +5051,7 @@ fn production_tags_79_h256_turbo_two_level_spend_and_consensus() {
     )
     .expect("verify production tags-79-h256-turbo spend");
     assert!(verified.verified);
+    assert!(!verified.truc);
     bitcoinconsensus::verify_with_flags(
         &spk,
         300_000,
@@ -4914,4 +5061,116 @@ fn production_tags_79_h256_turbo_two_level_spend_and_consensus() {
         bitcoinconsensus::VERIFY_ALL_PRE_TAPROOT,
     )
     .expect("Bitcoin Core 26.0 consensus must accept real production tags-79-h256-turbo spend");
+
+    // 2. Production `tags-79-h256-turbo` TRUC v3 + 240-sat P2A (`--truc`) spend.
+    let info_truc = derive_vault_info(seed.slip21_key(), network, LockKind::Tags79H256Turbo, 1)
+        .expect("derive production tags-79-h256-turbo #1");
+    let spk_truc = hex::decode(&info_truc.script_pubkey_hex).expect("spk hex");
+    let (ftx_truc, vout_truc) =
+        esplora.seed_vault(&spk_truc, &info_truc.script_hash, &[(300_000, 0)], 0)[0].clone();
+
+    let req_truc = SpendRequest {
+        index: 1,
+        truc: true,
+        destination: dest_addr,
+        ..req
+    };
+    let truc_result = spend_vault(
+        seed.slip21_key(),
+        &req_truc,
+        Some(&backend),
+        None,
+        &mut ledger,
+        &Control::new(),
+    )
+    .expect("spend real production tags-79-h256-turbo with TRUC v3 + 240-sat P2A");
+    assert!(truc_result.broadcast);
+    assert!(truc_result.truc);
+    assert_eq!(truc_result.p2a_anchor_sats, P2A_DUST_SATS);
+    assert_eq!(truc_result.output_sats, 300_000 - 15_000 - P2A_DUST_SATS);
+
+    let signed_truc: Transaction =
+        deserialize(&hex::decode(&truc_result.raw_tx_hex).expect("hex")).expect("decode TRUC tx");
+    assert_eq!(signed_truc.version, TRUC_VERSION);
+    let p2a_vout = truc::find_p2a_vout(&signed_truc).expect("find P2A output");
+    assert_eq!(
+        signed_truc.output[p2a_vout as usize].value.to_sat(),
+        P2A_DUST_SATS
+    );
+    truc::check_truc_package(TrucPolicy::Core28, &signed_truc, 300_000, SIGHASH_ALL, None)
+        .expect("Core 28 TRUC policy accepts production TRUC parent");
+    truc::check_truc_package(TrucPolicy::Core29, &signed_truc, 300_000, SIGHASH_ALL, None)
+        .expect("Core 29 TRUC policy accepts production TRUC parent");
+
+    let ver_truc = verify_signed_tx(
+        seed.slip21_key(),
+        network,
+        LockKind::Tags79H256Turbo,
+        1,
+        &ftx_truc,
+        vout_truc,
+        &signed_truc,
+    )
+    .expect("verify production TRUC v3 spend");
+    assert!(ver_truc.verified);
+    assert!(ver_truc.truc);
+    bitcoinconsensus::verify_with_flags(
+        &spk_truc,
+        300_000,
+        &bitcoin::consensus::serialize(&signed_truc),
+        None,
+        0,
+        bitcoinconsensus::VERIFY_ALL_PRE_TAPROOT,
+    )
+    .expect("Bitcoin Core 26.0 consensus must accept production TRUC v3 + 240-sat P2A spend");
+}
+
+#[test]
+fn cli_bench_subcommand_cpu_smoke_and_validation() {
+    let out = run_cli(
+        &[
+            "--no-gpu",
+            "--json",
+            "bench",
+            "--kind",
+            "tags-85-h256",
+            "--mode",
+            "two-level",
+            "--tries",
+            "4096",
+            "--threads",
+            "1",
+        ],
+        None,
+        &[],
+    );
+    assert!(
+        out.status.success(),
+        "bench CPU smoke failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).expect("parse bench JSON");
+    assert_eq!(report["kind"], "tags-85-h256");
+    assert_eq!(report["mode"], "two-level");
+    assert_eq!(report["gpu_only"], false);
+    assert_eq!(report["tries"], 4096);
+    assert!(report["tries_per_sec"].as_u64().unwrap_or(0) > 0);
+
+    // Reject conflicting flags & invalid mode for legacy.
+    let conflict = run_cli(&["--no-gpu", "bench", "--gpu-only"], None, &[]);
+    assert!(!conflict.status.success());
+
+    let bad_legacy_mode = run_cli(
+        &[
+            "--no-gpu",
+            "bench",
+            "--kind",
+            "legacy-124-h256",
+            "--mode",
+            "two-level",
+        ],
+        None,
+        &[],
+    );
+    assert!(!bad_legacy_mode.status.success());
 }

@@ -296,10 +296,10 @@ pub fn cpu_sha256_acceleration() -> &'static str {
 /// Approximate expected mean search tries for human progress context only.
 pub fn expected_mean_tries(kind: LockKind, mode: SpendMode) -> u64 {
     match (kind, mode) {
-        (LockKind::Tags79H256Turbo, _) => 10_880_000,
-        (LockKind::Tags80V2, _) => 41_500_000,
-        (LockKind::Tags87 | LockKind::Tags87H256, _) => 2_770_000_000,
-        (LockKind::Legacy124, _) => 1u64 << 26,
+        (LockKind::Tags79H256Turbo, _) => 8_600_000,
+        (LockKind::Tags85H256, _) => 929_000_000,
+        (LockKind::Tags87H256, _) => 2_210_000_000,
+        (LockKind::Legacy124 | LockKind::Legacy124H256, _) => 1u64 << 28,
         (LockKind::Tags80 | LockKind::Pins80 | LockKind::Mpins80Dev, SpendMode::TwoLevel) => {
             1u64 << 30
         }
@@ -336,10 +336,12 @@ pub struct ReviewCardData<'a> {
     pub output_sats: u64,
     pub change_address: Option<&'a str>,
     pub change_sats: u64,
+    pub p2a_anchor_sats: u64,
     pub fee_sats: u64,
     pub vsize_bound: u64,
     pub effective_sat_vb: u64,
     pub spend_mode: SpendMode,
+    pub truc: bool,
     pub threads: usize,
     pub gpu_engine: Option<&'a str>,
     pub resuming_tries: Option<u64>,
@@ -433,6 +435,16 @@ fn push_review_vault_and_outputs(rows: &mut Vec<CardRow>, data: &ReviewCardData<
             format_sats_btc(data.change_sats)
         )));
     }
+    if data.truc || data.p2a_anchor_sats > 0 {
+        rows.push(CardRow::Line(format!(
+            "{:<14}{} (TRUC v3 CPFP, SIGHASH_ALL 0x01)",
+            "P2A anchor:",
+            style.cyan(&format!(
+                "{} sats",
+                format_sats_commas(data.p2a_anchor_sats)
+            ))
+        )));
+    }
 
     let fee_pct = format_fee_pct_bps(data.fee_sats, data.input_sats);
     rows.push(CardRow::Line(format!(
@@ -460,9 +472,10 @@ fn push_review_execution(rows: &mut Vec<CardRow>, data: &ReviewCardData<'_>, sty
         None => cpu_desc,
     };
     rows.push(CardRow::Line(format!(
-        "{:<14}{}",
+        "{:<14}{}{}",
         "Spend mode:",
-        style.bold(data.spend_mode.id())
+        style.bold(data.spend_mode.id()),
+        if data.truc { " + TRUC v3 (P2A)" } else { "" }
     )));
     rows.push(CardRow::Line(format!("{:<14}{engine_desc}", "Engine:")));
 
@@ -1180,10 +1193,12 @@ mod tests {
             output_sats: 24_985_000,
             change_address: None,
             change_sats: 0,
+            p2a_anchor_sats: 0,
             fee_sats: 15_000,
             vsize_bound: 1_500,
             effective_sat_vb: 10,
             spend_mode: SpendMode::Fresh,
+            truc: false,
             threads: 16,
             gpu_engine: None,
             resuming_tries: Some(12_500_000),
@@ -1385,16 +1400,16 @@ mod tests {
     #[test]
     fn shell_quote_path_handles_plain_and_special_paths() {
         assert_eq!(
-            shell_quote_path(Path::new("/tmp/pqsb-recover/state.json")),
-            "/tmp/pqsb-recover/state.json"
+            shell_quote_path(Path::new("/var/lib/pqsb-recover/state.json")),
+            "/var/lib/pqsb-recover/state.json"
         );
         assert_eq!(
-            shell_quote_path(Path::new("/tmp/my recovery/state.json")),
-            "'/tmp/my recovery/state.json'"
+            shell_quote_path(Path::new("/var/lib/my recovery/state.json")),
+            "'/var/lib/my recovery/state.json'"
         );
         assert_eq!(
-            shell_quote_path(Path::new("/tmp/o'brien/state.json")),
-            "'/tmp/o'\\''brien/state.json'"
+            shell_quote_path(Path::new("/var/lib/o'brien/state.json")),
+            "'/var/lib/o'\\''brien/state.json'"
         );
         assert_eq!(shell_quote_path(Path::new("")), "''");
     }

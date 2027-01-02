@@ -38,6 +38,7 @@
  * Dual-52 outermost-scope threadgroup compaction kernel (`lqsb_pins_epoch_dual52`). */
 #define LQSB_KERNEL_ABI_VERSION 7u
 #define DUAL52_STRIDE 32u
+#define DUAL52_CAND_CAP (1u << 19)
 #define MAX_CACHED_PIPES 64u
 
 static uint32_t engine_probe_scan(void *ctx, const LqsbScanRequest *req, LqsbScanResult *out);
@@ -75,9 +76,10 @@ static uint32_t job_word(const LqsbScanRequest *req, size_t i) {
     return v;
 }
 
-static BOOL is_dual52_mode5(const LqsbScanRequest *req) {
+static BOOL is_dual52_mode5(const LqsbScanRequest *req, BOOL *out_narrow) {
     const size_t DESC_AT = 48, DESC_LEN = 16;
     const size_t table_words = req->table_len / 4;
+    if (out_narrow) *out_narrow = NO;
     if (table_words < DESC_AT || req->job_len < 4) return NO;
     uint32_t topo = table_word(req, 13);
     uint32_t h = table_word(req, 17);
@@ -96,10 +98,20 @@ static BOOL is_dual52_mode5(const LqsbScanRequest *req) {
     uint32_t mid2 = table_word(req, d2 + 0), nb2 = table_word(req, d2 + 1),
              q2 = table_word(req, d2 + 2), r2 = table_word(req, d2 + 3),
              s2 = table_word(req, d2 + 4), w2 = table_word(req, d2 + 5);
-    return q1 == 11u && r1 == 0u && s1 == 0u && nb1 == 1u &&
-           (size_t)mid1 + 8u <= table_words && (size_t)w1 + 16u <= table_words &&
-           q2 == 11u && r2 == 0u && s2 == 0u && nb2 == 1u &&
-           (size_t)mid2 + 8u <= table_words && (size_t)w2 + 16u <= table_words;
+    BOOL ok = q1 == 11u && r1 == 0u && s1 == 0u && nb1 == 1u &&
+              (size_t)mid1 + 8u <= table_words && (size_t)w1 + 16u <= table_words &&
+              q2 == 11u && r2 == 0u && s2 == 0u && nb2 == 1u &&
+              (size_t)mid2 + 8u <= table_words && (size_t)w2 + 16u <= table_words;
+    if (ok && out_narrow) {
+        uint32_t win_off = table_word(req, 8);
+        if ((win_off & 3u) == 0u) {
+            size_t bound_hi_w = (size_t)(win_off >> 2) + 16u * (size_t)o0 + 7u;
+            if (4u * (bound_hi_w + 1u) <= req->job_len) {
+                *out_narrow = (job_word(req, bound_hi_w) <= 0x0001ffffu);
+            }
+        }
+    }
+    return ok;
 }
 
 static void say(char *err, size_t err_len, NSString *why) {
@@ -116,6 +128,9 @@ typedef struct {
 @property(nonatomic, strong) id<MTLCommandBuffer> cb;
 @property(nonatomic, strong) id<MTLBuffer> cnt;
 @property(nonatomic, strong) id<MTLBuffer> hits;
+@property(nonatomic, strong) id<MTLBuffer> cand_cnt;
+@property(nonatomic, strong) id<MTLBuffer> cands;
+@property(nonatomic, strong) id<MTLBuffer> indirect;
 @property(nonatomic) uint64_t base;
 @property(nonatomic) uint32_t count;
 /* The count the budget asked for (count is less only at the end of the range). */
@@ -456,6 +471,78 @@ uniformGroups:(BOOL)uniformGroups {
     return YES;
 }
 
+/* Single-command-buffer 2-pass Dual-52 dispatch with indirect Pass 2 (zero CPU round-trip). */
+- (BOOL)startTwoPass:(LQSBSlot *)s
+               pass1:(id<MTLComputePipelineState>)ps1
+                prep:(id<MTLComputePipelineState>)psPrep
+               pass2:(id<MTLComputePipelineState>)ps2
+                 job:(id<MTLBuffer>)job
+               table:(id<MTLBuffer>)table
+                base:(uint64_t)base
+               count:(uint32_t)count
+                 run:(uint32_t)run
+              stride:(uint32_t)stride
+             candCap:(uint32_t)candCap
+                 cap:(uint32_t)cap
+               group:(NSUInteger)group {
+    *(uint32_t *)s.cnt.contents = 0;
+    *(uint32_t *)s.cand_cnt.contents = 0;
+    Args a1 = {base, count, run, candCap, stride};
+    Args a2 = {base, candCap, run, cap, stride};
+    uint32_t eff = stride > 0 ? stride : run;
+    NSUInteger threads = (NSUInteger)(((uint64_t)count + eff - 1) / eff);
+    NSUInteger groups = (threads + group - 1) / group;
+    if (groups == 0) groups = 1;
+    NSUInteger pass2Group = MIN((NSUInteger)64, ps2.maxTotalThreadsPerThreadgroup);
+    if (pass2Group == 0) pass2Group = 1;
+    s.base = base;
+    s.count = count;
+    s.cb = FAULT(LQSB_FAULT_COMMAND, s.nth) ? nil : [_queue commandBufferWithUnretainedReferences];
+    id<MTLComputeCommandEncoder> e = FAULT(LQSB_FAULT_ENCODER, s.nth) ? nil : [s.cb computeCommandEncoder];
+    if (!s.cb || !e) {
+        [e endEncoding];
+        s.cb = nil;
+        return NO;
+    }
+
+    [e setComputePipelineState:ps1];
+    [e setBuffer:job offset:0 atIndex:0];
+    [e setBuffer:table offset:0 atIndex:1];
+    [e setBytes:&a1 length:sizeof a1 atIndex:2];
+    [e setBuffer:s.cand_cnt offset:0 atIndex:3];
+    [e setBuffer:s.cands offset:0 atIndex:4];
+    [e setBuffer:job offset:0 atIndex:5];
+    [e setBuffer:table offset:0 atIndex:6];
+    [e dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
+    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+    [e setComputePipelineState:psPrep];
+    [e setBuffer:s.cand_cnt offset:0 atIndex:0];
+    [e setBytes:&candCap length:sizeof candCap atIndex:1];
+    [e setBuffer:s.indirect offset:0 atIndex:2];
+    [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+    [e setComputePipelineState:ps2];
+    [e setBuffer:job offset:0 atIndex:0];
+    [e setBuffer:table offset:0 atIndex:1];
+    [e setBytes:&a2 length:sizeof a2 atIndex:2];
+    [e setBuffer:s.cnt offset:0 atIndex:3];
+    [e setBuffer:s.hits offset:0 atIndex:4];
+    [e setBuffer:job offset:0 atIndex:5];
+    [e setBuffer:table offset:0 atIndex:6];
+    [e setBuffer:s.cand_cnt offset:0 atIndex:7];
+    [e setBuffer:s.cands offset:0 atIndex:8];
+    [e dispatchThreadgroupsWithIndirectBuffer:s.indirect
+                         indirectBufferOffset:0
+                        threadsPerThreadgroup:MTLSizeMake(pass2Group, 1, 1)];
+
+    [e endEncoding];
+    s.epoch = atomic_load(&_epoch);
+    [s.cb commit];
+    return YES;
+}
+
 /* iOS refused a command buffer: the app is leaving the foreground. Pause, unless a resume came after it was
  * committed (then it belongs to the last time in the background, and pausing now would never be undone). */
 - (void)refusedAt:(uint32_t)epoch {
@@ -498,19 +585,42 @@ uniformGroups:(BOOL)uniformGroups {
     }
     uint32_t mode = table_word(req, 3), picks = table_word(req, 9), run = table_word(req, 10);
     if (mode != req->mode || run == 0 || run != req->per_thread) return LQSB_UNAVAILABLE;
-    BOOL dual52 = (mode == 5u) && is_dual52_mode5(req);
-    NSString *name = mode == 1   ? @"lqsb_pins"
-                     : mode == 2 ? @"lqsb_legacy_nonce"
-                     : mode == 4 ? @"lqsb_pins_aligned"
-                     : mode == 5 ? (dual52 ? @"lqsb_pins_epoch_dual52" : @"lqsb_pins_epoch")
-                     : mode == 3 ? [NSString stringWithFormat:@"lqsb_subset_%u", picks]
-                                 : nil;
-    if (!name) return LQSB_UNAVAILABLE;
-    id<MTLComputePipelineState> ps = [self pipeForRequest:req mode:mode name:name];
-    if (!ps && dual52) {
-        dual52 = NO;
-        name = @"lqsb_pins_epoch";
+    BOOL narrow = NO;
+    BOOL dual52 = (mode == 5u) && is_dual52_mode5(req, &narrow);
+    BOOL twoPass = NO;
+    id<MTLComputePipelineState> ps = nil;
+    id<MTLComputePipelineState> psPrep = nil;
+    id<MTLComputePipelineState> ps2 = nil;
+    NSString *name = nil;
+
+    if (dual52 && narrow) {
+        id<MTLComputePipelineState> p1 =
+            [self pipeForRequest:req mode:mode name:@"lqsb_pins_epoch_dual52_pass1"];
+        id<MTLComputePipelineState> prep = p1 ? [self pipe:@"lqsb_dual52_prep_indirect"] : nil;
+        id<MTLComputePipelineState> p2 =
+            prep ? [self pipeForRequest:req mode:mode name:@"lqsb_pins_epoch_dual52_pass2"] : nil;
+        if (p1 && prep && p2) {
+            ps = p1;
+            psPrep = prep;
+            ps2 = p2;
+            name = @"lqsb_pins_epoch_dual52_pass1";
+            twoPass = YES;
+        }
+    }
+    if (!ps) {
+        name = mode == 1   ? @"lqsb_pins"
+               : mode == 2 ? @"lqsb_legacy_nonce"
+               : mode == 4 ? @"lqsb_pins_aligned"
+               : mode == 5 ? (dual52 ? @"lqsb_pins_epoch_dual52" : @"lqsb_pins_epoch")
+               : mode == 3 ? [NSString stringWithFormat:@"lqsb_subset_%u", picks]
+                           : nil;
+        if (!name) return LQSB_UNAVAILABLE;
         ps = [self pipeForRequest:req mode:mode name:name];
+        if (!ps && dual52) {
+            dual52 = NO;
+            name = @"lqsb_pins_epoch";
+            ps = [self pipeForRequest:req mode:mode name:name];
+        }
     }
     if (!ps) return LQSB_UNAVAILABLE;
 
@@ -539,13 +649,21 @@ uniformGroups:(BOOL)uniformGroups {
                          ? nil
                          : [_dev newBufferWithLength:(NSUInteger)cap * LQSB_HIT_LEN
                                              options:MTLResourceStorageModeShared];
+            if (twoPass) {
+                s.cand_cnt = [_dev newBufferWithLength:4 options:MTLResourceStorageModeShared];
+                s.cands = [_dev newBufferWithLength:(NSUInteger)DUAL52_CAND_CAP * 8u
+                                            options:MTLResourceStorageModeShared];
+                s.indirect = [_dev newBufferWithLength:3u * sizeof(uint32_t)
+                                               options:MTLResourceStorageModeShared];
+                ready = ready && s.cand_cnt && s.cands && s.indirect;
+            }
             ready = ready && s.cnt && s.hits;
             [slots addObject:s];
         }
         uint32_t status = LQSB_UNAVAILABLE;
         if (ready) {
-            status = [self dispatch:req pipe:ps name:name job:job table:table slots:slots run:run cap:cap
-                              group:group rate:rate dual52:dual52 probing:probing result:out];
+            status = [self dispatch:req pipe:ps prep:psPrep pass2:ps2 name:name job:job table:table slots:slots run:run
+                                cap:cap group:group rate:rate dual52:dual52 twoPass:twoPass probing:probing result:out];
         } else if (!probing) {
             os_unfair_lock_lock(&_cfg);
             _stats.failures++;
@@ -553,6 +671,9 @@ uniformGroups:(BOOL)uniformGroups {
         }
         /* Every command buffer this scan committed has completed (dispatch: returns only then). */
         for (LQSBSlot *s in slots) {
+            wipe_buffer(s.cands);
+            wipe_buffer(s.cand_cnt);
+            wipe_buffer(s.indirect);
             wipe_buffer(s.hits);
             wipe_buffer(s.cnt);
         }
@@ -566,6 +687,8 @@ uniformGroups:(BOOL)uniformGroups {
 /* The dispatch loop of one scan. Returns with nothing in flight. */
 - (uint32_t)dispatch:(const LqsbScanRequest *)req
                 pipe:(id<MTLComputePipelineState>)ps
+                prep:(id<MTLComputePipelineState>)psPrep
+               pass2:(id<MTLComputePipelineState>)ps2
                 name:(NSString *)name
                  job:(id<MTLBuffer>)job
                table:(id<MTLBuffer>)table
@@ -575,6 +698,7 @@ uniformGroups:(BOOL)uniformGroups {
                group:(NSUInteger)group
                 rate:(double)rate
               dual52:(BOOL)dual52
+             twoPass:(BOOL)twoPass
              probing:(BOOL)probing
               result:(LqsbScanResult *)out {
     const uint32_t mode = req->mode;
@@ -622,8 +746,13 @@ uniformGroups:(BOOL)uniformGroups {
             s.want = (uint32_t)MIN(want, (uint64_t)MAX_TRIES);
             s.nth = nth++;
             uint32_t count = (uint32_t)MIN((uint64_t)s.want, req->to - at);
-            if (![self start:s pipe:ps job:job table:table base:at count:count run:run stride:stride cap:cap group:group
-                uniformGroups:dual52]) {
+            BOOL started = twoPass
+                               ? [self startTwoPass:s pass1:ps prep:psPrep pass2:ps2 job:job table:table base:at
+                                              count:count run:run stride:stride candCap:DUAL52_CAND_CAP cap:cap
+                                              group:group]
+                               : [self start:s pipe:ps job:job table:table base:at count:count run:run stride:stride
+                                         cap:cap group:group uniformGroups:dual52];
+            if (!started) {
                 /* Nothing committed for [at, ...): what is in flight below it still counts, then the rest goes to the
                  * CPU. */
                 os_unfair_lock_lock(&_cfg);

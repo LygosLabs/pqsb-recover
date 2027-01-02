@@ -12,13 +12,19 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use bitcoin::absolute::LockTime;
 use bitcoin::{Address, Amount, Script, ScriptBuf, Transaction, TxOut, Txid};
+use lygos_qsb::job::{Body, Job, NoncePrf, PinsEpoch, PinsNonce, Template, Topology, Window};
 use lygos_qsb::kind::{Family, LockKind, VaultLock};
+use lygos_qsb::predicate::signed_table;
 use lygos_qsb::search::{self, Checkpoint, Control, Outcome};
 use lygos_qsb::spend::{
-    aligned_script_len, is_payment_destination, EpochWidth, Funding, SearchSeed, SpendMode,
-    SpendTemplate,
+    aligned_nonce_script, aligned_pad, aligned_script_len, epoch_mask, epoch_salt,
+    is_payment_destination, EpochWidth, Funding, SearchSeed, SpendMode, SpendTemplate,
 };
+use lygos_qsb::tags_h256::TagsH256Lock;
+use lygos_qsb::truc::{self, TrucPolicy, P2A_DUST_SATS, TRUC_PARENT_MAX_VSIZE, TRUC_VERSION};
+use lygos_qsb::tx::{bip143_preimage, outputs_bytes, SIGHASH_ALL};
 use lygos_qsb::{gate, Network};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -69,6 +75,7 @@ pub struct SpendRequest {
     pub fee_sats: Option<u64>,
     pub target_blocks: u32,
     pub mode: SpendMode,
+    pub truc: bool,
     pub vout_filter: Option<(Txid, u32)>,
     pub threads: usize,
     pub no_gpu: bool,
@@ -96,10 +103,14 @@ pub struct SpendReview {
     pub output_sats: u64,
     pub change_address: Option<String>,
     pub change_sats: u64,
+    #[serde(default)]
+    pub p2a_anchor_sats: u64,
     pub fee_sats: u64,
     pub vsize_bound: u64,
     pub effective_sat_vb: u64,
     pub spend_mode: SpendMode,
+    #[serde(default)]
+    pub truc: bool,
     pub threads: usize,
     pub resuming_tries: Option<u64>,
     pub dry_run: bool,
@@ -160,9 +171,13 @@ pub struct SpendResult {
     pub input_sats: u64,
     pub output_sats: u64,
     pub change_sats: u64,
+    #[serde(default)]
+    pub p2a_anchor_sats: u64,
     pub fee_sats: u64,
     pub vsize: u64,
     pub spend_mode: String,
+    #[serde(default)]
+    pub truc: bool,
     pub tries: u64,
     pub elapsed_ms: u64,
     pub txid: Txid,
@@ -182,6 +197,8 @@ pub struct VerifiedTxReport {
     pub vsize: u64,
     pub fee_sats: u64,
     pub spend_mode: String,
+    #[serde(default)]
+    pub truc: bool,
     pub verified: bool,
 }
 
@@ -203,6 +220,7 @@ struct SpendPlan {
     outputs: Vec<TxOut>,
     output_sats: u64,
     change_sats: u64,
+    p2a_anchor_sats: u64,
     fee_sats: u64,
     vsize_bound: u64,
 }
@@ -214,8 +232,7 @@ enum SearchOutcome {
 }
 
 /// Derives public metadata for `(network, kind, index)` and verifies its Lean script certificate
-/// where applicable (`tags-79-h256-turbo`, `tags-87-h256`, `tags-80-v2`, `tags-87`, `tags-80`,
-/// `pins-80`).
+/// where applicable (`tags-79-h256-turbo`, `tags-85-h256`, `tags-87-h256`, `tags-80`, `pins-80`).
 pub fn derive_vault_info(
     slip21_key: &[u8; 32],
     network: Network,
@@ -353,10 +370,8 @@ pub fn derive_test_lock(
     use lygos_qsb::derive::fixtures;
     use lygos_qsb::kind::{test_lengths, Layout, TagsH256Layout};
     use lygos_qsb::legacy::LegacyLock;
+    use lygos_qsb::legacy_h256::LegacyH256Lock;
     use lygos_qsb::pins::PinsLock;
-    use lygos_qsb::tags_87::Tags87Lock;
-    use lygos_qsb::tags_h256::TagsH256Lock;
-    use lygos_qsb::tags_v2::TagsV2Lock;
 
     match kind {
         LockKind::Legacy124 => {
@@ -365,6 +380,19 @@ pub fn derive_test_lock(
                 fixtures::vault_key(slip21_key, network, &Layout::Legacy(layout.clone()), index)?;
             let secrets = fixtures::legacy(&vk, &layout)?;
             Ok(VaultLock::Legacy(Box::new(LegacyLock::new(
+                layout, secrets,
+            )?)))
+        }
+        LockKind::Legacy124H256 => {
+            let layout = test_lengths::legacy_h256();
+            let vk = fixtures::vault_key(
+                slip21_key,
+                network,
+                &Layout::LegacyH256(layout.clone()),
+                index,
+            )?;
+            let secrets = fixtures::legacy_h256(&vk, &layout)?;
+            Ok(VaultLock::LegacyH256(Box::new(LegacyH256Lock::new(
                 layout, secrets,
             )?)))
         }
@@ -389,27 +417,23 @@ pub fn derive_test_lock(
             let secrets = fixtures::pins(&vk, &layout)?;
             Ok(VaultLock::Pins(Box::new(PinsLock::new(layout, secrets)?)))
         }
-        LockKind::Tags80V2 => {
-            let layout = test_lengths::tags_v2();
-            let vk =
-                fixtures::vault_key(slip21_key, network, &Layout::TagsV2(layout.clone()), index)?;
-            Ok(VaultLock::TagsV2(Box::new(TagsV2Lock::from_key(
-                &vk, layout,
-            )?)))
-        }
-        LockKind::Tags87 => {
-            let layout = test_lengths::tags_87();
-            let vk =
-                fixtures::vault_key(slip21_key, network, &Layout::Tags87(layout.clone()), index)?;
-            Ok(VaultLock::Tags87(Box::new(Tags87Lock::from_key(
-                &vk, layout,
-            )?)))
-        }
         LockKind::Tags79H256Turbo => {
             let layout = TagsH256Layout {
                 kind_label: "tags-79-h256-turbo",
                 ..test_lengths::tags_h256()
             };
+            let vk = fixtures::vault_key(
+                slip21_key,
+                network,
+                &Layout::TagsH256(layout.clone()),
+                index,
+            )?;
+            Ok(VaultLock::TagsH256(Box::new(TagsH256Lock::from_key(
+                &vk, layout,
+            )?)))
+        }
+        LockKind::Tags85H256 => {
+            let layout = test_lengths::tags_85_h256();
             let vk = fixtures::vault_key(
                 slip21_key,
                 network,
@@ -501,10 +525,10 @@ fn validate_transport_prerequisites(
         )),
         Family::Legacy => {
             let Some(relay_client) = relay else {
-                return Err(RecoverError::InvalidInput(
-                    "broadcasting a legacy-124 spend requires a Slipstream relay (or pass --dry-run)"
-                        .to_owned(),
-                ));
+                return Err(RecoverError::InvalidInput(format!(
+                    "broadcasting a {} spend requires a Slipstream relay (or pass --dry-run)",
+                    req.kind.id()
+                )));
             };
             relay_client.verify_chain()
         }
@@ -592,6 +616,17 @@ fn validate_spend_mode(req: &SpendRequest) -> Result<()> {
             req.kind.family()
         )));
     }
+    if req.truc
+        && !matches!(
+            req.kind,
+            LockKind::Tags79H256Turbo | LockKind::Tags85H256 | LockKind::Tags87H256
+        )
+    {
+        return Err(RecoverError::InvalidInput(format!(
+            "--truc (TRUC v3 + 240-sat P2A CPFP anchor) is supported only for pure-SHA-256 SegWit locks (tags-79-h256-turbo, tags-85-h256, tags-87-h256), not {}",
+            req.kind.id()
+        )));
+    }
     Ok(())
 }
 
@@ -676,10 +711,7 @@ fn prepare_spend_core(
             let expected = EpochWidth::for_kind(req.kind);
             if matches!(
                 req.kind,
-                LockKind::Tags79H256Turbo
-                    | LockKind::Tags87H256
-                    | LockKind::Tags80V2
-                    | LockKind::Tags87
+                LockKind::Tags79H256Turbo | LockKind::Tags85H256 | LockKind::Tags87H256
             ) && width != expected
             {
                 return Err(RecoverError::Ledger(format!(
@@ -705,10 +737,12 @@ fn prepare_spend_core(
         output_sats: plan.output_sats,
         change_address: req.change_address.clone(),
         change_sats: plan.change_sats,
+        p2a_anchor_sats: plan.p2a_anchor_sats,
         fee_sats: plan.fee_sats,
         vsize_bound: plan.vsize_bound,
         effective_sat_vb,
         spend_mode: req.mode,
+        truc: req.truc,
         threads: resolved_thread_count(req.threads),
         resuming_tries: resume_cp.as_ref().map(|cp| cp.done),
         dry_run: req.dry_run,
@@ -760,6 +794,7 @@ fn execute_prepared_core(
             lock,
             &req,
             &funding,
+            &plan.outputs,
             &tpl,
             &search_seed,
             resume_cp.as_ref(),
@@ -814,9 +849,11 @@ fn execute_prepared_core(
         input_sats: funding.amount(),
         output_sats: plan.output_sats,
         change_sats: plan.change_sats,
+        p2a_anchor_sats: plan.p2a_anchor_sats,
         fee_sats: plan.fee_sats,
         vsize,
         spend_mode: req.mode.id().to_owned(),
+        truc: req.truc,
         tries,
         elapsed_ms,
         txid,
@@ -1093,13 +1130,8 @@ fn lock_vsize_bound(lock: &VaultLock, out_scripts: &[&[u8]], mode: SpendMode) ->
     };
     match lock {
         VaultLock::Legacy(legacy_lock) => legacy_lock.public().spend_size(out_scripts),
+        VaultLock::LegacyH256(legacy_lock) => legacy_lock.public().spend_size(out_scripts),
         VaultLock::Pins(pins_lock) => pins_lock
-            .public()
-            .spend_vsize_with(out_scripts, nonce_script_len),
-        VaultLock::TagsV2(v2_lock) => v2_lock
-            .public()
-            .spend_vsize_with(out_scripts, nonce_script_len),
-        VaultLock::Tags87(t87_lock) => t87_lock
             .public()
             .spend_vsize_with(out_scripts, nonce_script_len),
         VaultLock::TagsH256(h256_lock) => h256_lock
@@ -1108,35 +1140,53 @@ fn lock_vsize_bound(lock: &VaultLock, out_scripts: &[&[u8]], mode: SpendMode) ->
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "checked output builder keeps fee, P2A anchor, and change bounds explicit"
+)]
 fn build_checked_outputs(
     dest_spk: ScriptBuf,
     change_spk: Option<ScriptBuf>,
     input_sats: u64,
     send_sats: Option<u64>,
+    p2a_anchor_sats: u64,
     fee_sats: u64,
     vsize_bound: u64,
     warnings: &mut Vec<String>,
 ) -> Result<SpendPlan> {
-    if fee_sats >= input_sats {
-        return Err(RecoverError::InvalidInput(format!(
-            "fee ({fee_sats} sats) meets or exceeds input value ({input_sats} sats)"
-        )));
+    let overhead = fee_sats.checked_add(p2a_anchor_sats).ok_or_else(|| {
+        RecoverError::InvalidInput("fee_sats + p2a_anchor_sats overflow".to_owned())
+    })?;
+    if overhead >= input_sats {
+        return Err(RecoverError::InvalidInput(if p2a_anchor_sats > 0 {
+            format!(
+                "fee ({fee_sats} sats) + P2A anchor ({p2a_anchor_sats} sats) meets or exceeds input value ({input_sats} sats)"
+            )
+        } else {
+            format!("fee ({fee_sats} sats) meets or exceeds input value ({input_sats} sats)")
+        }));
     }
 
     let (output_sats, change_sats) = if let Some(send) = send_sats {
-        let needed = send.checked_add(fee_sats).ok_or_else(|| {
-            RecoverError::InvalidInput("send_sats + fee_sats overflow".to_owned())
+        let needed = send.checked_add(overhead).ok_or_else(|| {
+            RecoverError::InvalidInput("send_sats + fee_sats + p2a_anchor_sats overflow".to_owned())
         })?;
         let change = input_sats.checked_sub(needed).ok_or_else(|| {
-            RecoverError::InvalidInput(format!(
-                "input ({input_sats} sats) is less than send ({send} sats) + fee ({fee_sats} sats)"
-            ))
+            RecoverError::InvalidInput(if p2a_anchor_sats > 0 {
+                format!(
+                    "input ({input_sats} sats) is less than send ({send} sats) + P2A anchor ({p2a_anchor_sats} sats) + fee ({fee_sats} sats)"
+                )
+            } else {
+                format!(
+                    "input ({input_sats} sats) is less than send ({send} sats) + fee ({fee_sats} sats)"
+                )
+            })
         })?;
         (send, change)
     } else {
-        let sweep = input_sats.checked_sub(fee_sats).ok_or_else(|| {
+        let sweep = input_sats.checked_sub(overhead).ok_or_else(|| {
             RecoverError::InvalidInput(format!(
-                "fee ({fee_sats} sats) exceeds input ({input_sats} sats)"
+                "fee + P2A anchor ({overhead} sats) exceeds input ({input_sats} sats)"
             ))
         })?;
         (sweep, 0)
@@ -1177,6 +1227,7 @@ fn build_checked_outputs(
         outputs,
         output_sats,
         change_sats,
+        p2a_anchor_sats,
         fee_sats,
         vsize_bound,
     })
@@ -1231,13 +1282,35 @@ fn compute_fee_and_outputs(
         ));
     }
 
+    if req.truc {
+        if let VaultLock::TagsH256(h256_lock) = lock {
+            truc::check_truc_sighash(h256_lock.public().layout.sighash_type)?;
+        } else {
+            return Err(RecoverError::InvalidInput(format!(
+                "--truc is supported only for pure-SHA-256 SegWit locks, not {}",
+                req.kind.id()
+            )));
+        }
+    }
+
+    let p2a_spk = lygos_qsb::p2a_script_pubkey();
+    let p2a_anchor_sats = if req.truc { P2A_DUST_SATS } else { 0 };
+
     let mut out_scripts: Vec<&[u8]> = vec![dest_spk.as_bytes()];
     if let Some(ref cspk) = change_spk {
         out_scripts.push(cspk.as_bytes());
     }
+    if req.truc {
+        out_scripts.push(p2a_spk.as_bytes());
+    }
 
     let kind_vsize = req.kind.spend_vsize_bound_as(&out_scripts, req.mode)?;
     let vsize_bound = kind_vsize.max(lock_vsize_bound(lock, &out_scripts, req.mode));
+    if req.truc && vsize_bound > u64::try_from(TRUC_PARENT_MAX_VSIZE).unwrap_or(10_000) {
+        return Err(RecoverError::SafetyCheck(format!(
+            "TRUC parent vsize bound ({vsize_bound} vB) exceeds BIP-431 cap ({TRUC_PARENT_MAX_VSIZE} vB)"
+        )));
+    }
     let fee_sats = resolve_fee_sats(req, vsize_bound, backend, relay)?;
 
     let fee_auto_estimated = req.fee_sats.is_none() && req.fee_rate_sat_vb.is_none();
@@ -1257,6 +1330,7 @@ fn compute_fee_and_outputs(
         change_spk,
         input_sats,
         req.send_sats,
+        p2a_anchor_sats,
         fee_sats,
         vsize_bound,
         warnings,
@@ -1339,7 +1413,8 @@ fn load_or_create_search_state(
             && saved.change_address == req.change_address
             && saved.amount_sats == plan.output_sats
             && saved.fee_sats == plan.fee_sats
-            && saved.spend_mode == req.mode.id();
+            && saved.spend_mode == req.mode.id()
+            && saved.truc == req.truc;
 
         if matches {
             let raw_seed = Zeroizing::new(hex::decode(&saved.search_seed_hex).map_err(|e| {
@@ -1392,6 +1467,7 @@ fn build_checkpoint_record(
         amount_sats: plan.output_sats,
         fee_sats: plan.fee_sats,
         spend_mode: req.mode.id().to_owned(),
+        truc: req.truc,
         search_seed_hex: RedactedSecret::new(hex::encode(search_seed.expose())),
         checkpoint_hex: hex::encode(cp.to_bytes()),
         tries: cp.done,
@@ -1416,10 +1492,336 @@ where
     }
 }
 
+fn truc_parent_tx_with(
+    funding: &Funding,
+    payments: &[TxOut],
+    mode: SpendMode,
+    nonce: &[u8; 32],
+    lock_time: u32,
+) -> Result<Transaction> {
+    match mode {
+        SpendMode::Fresh | SpendMode::TwoLevel => {
+            let (mut tx, _) = truc::build_truc_parent_tx(
+                funding,
+                payments.to_vec(),
+                P2A_DUST_SATS,
+                Some(*nonce),
+                SIGHASH_ALL,
+            )?;
+            tx.lock_time = LockTime::from_consensus(lock_time);
+            Ok(tx)
+        }
+        SpendMode::FreshAligned => {
+            let (mut tx, _) = truc::build_truc_parent_tx(
+                funding,
+                payments.to_vec(),
+                P2A_DUST_SATS,
+                None,
+                SIGHASH_ALL,
+            )?;
+            let pad = aligned_pad(outputs_bytes(&tx.output).len());
+            tx.output.push(TxOut {
+                value: Amount::ZERO,
+                script_pubkey: aligned_nonce_script(pad, nonce),
+            });
+            tx.lock_time = LockTime::from_consensus(lock_time);
+            Ok(tx)
+        }
+    }
+}
+
+fn truc_parent_tx_at(
+    funding: &Funding,
+    payments: &[TxOut],
+    mode: SpendMode,
+    width: EpochWidth,
+    seed: &SearchSeed,
+    k: u64,
+) -> Result<Transaction> {
+    match mode {
+        SpendMode::Fresh => truc_parent_tx_with(funding, payments, mode, &seed.nonce(k), 0),
+        SpendMode::FreshAligned => {
+            let nonce = lygos_qsb::aes::aligned_nonce(seed.expose(), k);
+            truc_parent_tx_with(funding, payments, mode, &nonce, 0)
+        }
+        SpendMode::TwoLevel => {
+            let (epoch, j) = width.split(k);
+            let salt = epoch_salt(seed.expose(), epoch);
+            let lock_time = j ^ epoch_mask(seed.expose(), epoch);
+            truc_parent_tx_with(funding, payments, mode, &salt, lock_time)
+        }
+    }
+}
+
+fn build_truc_tags_h256_job(
+    lock: &TagsH256Lock,
+    funding: &Funding,
+    payments: &[TxOut],
+    mode: SpendMode,
+    seed: &SearchSeed,
+    epoch: u64,
+) -> Result<Job> {
+    let pub_lock = lock.public();
+    let sighash = u32::from(pub_lock.layout.sighash_type);
+    let windows = pub_lock
+        .layout
+        .d
+        .iter()
+        .map(|d| Window::of(*d))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let rows = Zeroizing::new(signed_table(lock.scalars()));
+    let (keys, kid): (Vec<_>, Vec<_>) = rows.iter().copied().unzip();
+    let tight_g = u32::try_from(pub_lock.layout.tight_gate()).unwrap_or(u32::MAX);
+    let mut order: Vec<u32> = (0..lygos_qsb::tags_h256::H_GATES)
+        .map(|i| u32::try_from(i).unwrap_or(u32::MAX))
+        .collect();
+    order.sort_by_key(|&i| {
+        (
+            pub_lock
+                .layout
+                .d
+                .get(i as usize)
+                .copied()
+                .unwrap_or(u8::MAX),
+            i != tight_g,
+            std::cmp::Reverse(i),
+        )
+    });
+
+    let build_digests = |tx: &Transaction, back: usize| -> Result<Vec<Template>> {
+        let mut digests = Vec::with_capacity(pub_lock.code_offsets.len());
+        for &off in &pub_lock.code_offsets {
+            let code = pub_lock.script.get(off..).unwrap_or_default();
+            let pre = bip143_preimage(tx, 0, code, funding.amount(), sighash)?;
+            let slot_at = pre.len().checked_sub(back).ok_or_else(|| {
+                RecoverError::SafetyCheck("BIP-143 preimage shorter than slot".to_owned())
+            })?;
+            digests.push(Template::new(&pre, slot_at)?);
+        }
+        Ok(digests)
+    };
+
+    let body = match mode {
+        SpendMode::TwoLevel => {
+            let salt = epoch_salt(seed.expose(), epoch);
+            let tx = truc_parent_tx_with(funding, payments, mode, &salt, 0)?;
+            let first_off = pub_lock.code_offsets.first().copied().unwrap_or(0);
+            let pre0 = bip143_preimage(
+                &tx,
+                0,
+                pub_lock.script.get(first_off..).unwrap_or_default(),
+                funding.amount(),
+                sighash,
+            )?;
+            let mut value = [0u8; 32];
+            let tail = pre0
+                .len()
+                .checked_sub(32)
+                .and_then(|s| pre0.get(s..))
+                .ok_or_else(|| {
+                    RecoverError::SafetyCheck("BIP-143 preimage shorter than 32 bytes".to_owned())
+                })?;
+            value.copy_from_slice(tail);
+            let digests = build_digests(&tx, 32)?;
+            Body::PinsEpoch(PinsEpoch {
+                topology: Topology::Star,
+                value,
+                mask: epoch_mask(seed.expose(), epoch),
+                digests,
+                order,
+            })
+        }
+        SpendMode::Fresh | SpendMode::FreshAligned => {
+            let prf = match mode {
+                SpendMode::Fresh => NoncePrf::Sha256,
+                SpendMode::FreshAligned => NoncePrf::AesXor,
+                SpendMode::TwoLevel => unreachable!(),
+            };
+            let tx = truc_parent_tx_with(funding, payments, mode, &[0u8; 32], 0)?;
+            let outs = outputs_bytes(&tx.output);
+            let out_slot = outs.len().checked_sub(32).ok_or_else(|| {
+                RecoverError::SafetyCheck("serialized outputs shorter than nonce slot".to_owned())
+            })?;
+            let outputs = Template::new(&outs, out_slot)?;
+            let digests = build_digests(&tx, 40)?;
+            Body::PinsNonce(PinsNonce {
+                prf,
+                topology: Topology::Star,
+                seed: *seed.expose(),
+                outputs,
+                digests,
+                order,
+            })
+        }
+    };
+
+    Ok(Job {
+        windows,
+        keys,
+        kid,
+        body,
+    })
+}
+
+fn check_truc_epoch_width(lock: &TagsH256Lock, mode: SpendMode, width: EpochWidth) -> Result<()> {
+    if mode != SpendMode::TwoLevel || lock.public().layout.level == "test" {
+        return Ok(());
+    }
+    if lock.public().layout.kind_label == "tags-79-h256-turbo"
+        || lock.public().layout.d == lygos_qsb::tags_h256::LIMITS_79_TURBO
+    {
+        if width != EpochWidth::Bits20 {
+            return Err(RecoverError::InvalidInput(format!(
+                "tags-79-h256-turbo two-level search requires EpochWidth::Bits20, got {width:?}"
+            )));
+        }
+    } else if !matches!(
+        width,
+        EpochWidth::Bits28 | EpochWidth::Bits24 | EpochWidth::Bits20
+    ) {
+        return Err(RecoverError::InvalidInput(format!(
+            "{} two-level search requires EpochWidth::Bits28, Bits24, or Bits20; got {width:?}",
+            lock.public().layout.kind_label
+        )));
+    }
+    Ok(())
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "TRUC v3 + 240-sat P2A search mirrors lygos_qsb::search::tags_h256_on across CPU and GPU engines"
+)]
+fn search_tags_h256_truc_on(
+    engine: &dyn search::Engine,
+    lock: &TagsH256Lock,
+    kind_id: &str,
+    funding: &Funding,
+    payments: &[TxOut],
+    mode: SpendMode,
+    width: EpochWidth,
+    seed: &SearchSeed,
+    resume: Option<&Checkpoint>,
+    control: &Control,
+    max_nonces: u64,
+) -> Result<SearchOutcome> {
+    truc::check_truc_sighash(lock.public().layout.sighash_type)?;
+    check_truc_epoch_width(lock, mode, width)?;
+
+    let (nonce_batch, _) = engine.batches();
+    if max_nonces == 0 || nonce_batch == 0 {
+        return Err(RecoverError::InvalidInput(
+            "threads, batches, and round cap must each be at least 1".to_owned(),
+        ));
+    }
+
+    let mut cur_job = build_truc_tags_h256_job(lock, funding, payments, mode, seed, 0)?;
+    let mut cur_start = 0u64;
+    let id = cur_job.id();
+    let cp_width = (mode == SpendMode::TwoLevel).then_some(width);
+
+    let mut k = 0u64;
+    let mut done0 = 0u64;
+    if let Some(c) = resume {
+        if c.job != id || c.stage.is_some() || c.mode != mode || c.width != cp_width {
+            return Err(RecoverError::Ledger(
+                "saved checkpoint does not match this TRUC v3 spend".to_owned(),
+            ));
+        }
+        k = c.next_k;
+        done0 = c.done;
+    }
+
+    let base = control.done();
+    loop {
+        let make_cp = |next_k: u64| Checkpoint {
+            job: id,
+            mode,
+            width: cp_width,
+            next_k,
+            stage: None,
+            done: done0.saturating_add(control.done().saturating_sub(base)),
+        };
+        if control.is_cancelled() {
+            return Ok(SearchOutcome::Cancelled(make_cp(k)));
+        }
+        if k >= max_nonces {
+            return Ok(SearchOutcome::Exhausted(make_cp(k)));
+        }
+
+        let start = match mode {
+            SpendMode::TwoLevel => width.start_of(k),
+            SpendMode::Fresh | SpendMode::FreshAligned => 0,
+        };
+        if start != cur_start {
+            let epoch = width.split(start).0;
+            cur_job = build_truc_tags_h256_job(lock, funding, payments, mode, seed, epoch)?;
+            cur_start = start;
+        }
+        let space = match mode {
+            SpendMode::TwoLevel => cur_job.space().min(width.tries()),
+            SpendMode::Fresh | SpendMode::FreshAligned => cur_job.space(),
+        };
+        let job_end = cur_start.saturating_add(space);
+        let end = k.saturating_add(nonce_batch).min(max_nonces).min(job_end);
+
+        let local_from = k - cur_start;
+        let local_end = end - cur_start;
+        let scanned = engine.scan(&cur_job, local_from, local_end, control)?;
+        let reached_local = scanned.next.clamp(local_from, local_end);
+        let stopped_early =
+            reached_local < local_end && (scanned.stopped || reached_local == local_from);
+        let reached = reached_local.saturating_add(cur_start);
+
+        let mut indices: Vec<u64> = scanned
+            .hits
+            .iter()
+            .map(|hit| hit.index.saturating_add(cur_start))
+            .filter(|index| (k..reached).contains(index))
+            .collect();
+        indices.sort_unstable();
+        indices.dedup();
+
+        for index in indices {
+            let tx = truc_parent_tx_at(funding, payments, mode, width, seed, index)?;
+            if let Some(sol) = lock.match_tx(&tx, 0, funding.amount())? {
+                let signed = truc::assemble_tags_h256_truc_as(lock, &tx, funding, &sol, mode, true)
+                    .map_err(|e| gate_rejected(kind_id, &e))?;
+                truc::check_truc_package(
+                    TrucPolicy::Core28,
+                    &signed,
+                    funding.amount(),
+                    lock.public().layout.sighash_type,
+                    None,
+                )
+                .map_err(|e| gate_rejected(kind_id, &e))?;
+                truc::check_truc_package(
+                    TrucPolicy::Core29,
+                    &signed,
+                    funding.amount(),
+                    lock.public().layout.sighash_type,
+                    None,
+                )
+                .map_err(|e| gate_rejected(kind_id, &e))?;
+                return Ok(SearchOutcome::Signed(signed));
+            }
+        }
+
+        if stopped_early {
+            return Ok(SearchOutcome::Cancelled(make_cp(reached)));
+        }
+        k = reached;
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "search dispatcher passes lock, funding, outputs, template, seed, checkpoint, and control"
+)]
 fn execute_search_and_assemble(
     lock: &VaultLock,
     req: &SpendRequest,
     funding: &Funding,
+    payments: &[TxOut],
     tpl: &SpendTemplate,
     search_seed: &SearchSeed,
     resume_cp: Option<&Checkpoint>,
@@ -1449,23 +1851,18 @@ fn execute_search_and_assemble(
                 Ok(tx)
             },
         ),
-        VaultLock::TagsV2(l) => finalize_search_outcome(
-            search::tags_v2_on(eng, l, tpl, search_seed, resume_cp, control, cap)?,
-            |found| {
-                let tx = l.assemble_as(&found.tx, funding, &found.sol, mode)?;
-                gate::verify_tags_v2_as(l.public(), funding, &tx, mode)
-                    .map_err(|e| gate_rejected("tags-80-v2", &e))?;
-                Ok(tx)
-            },
-        ),
-        VaultLock::Tags87(l) => finalize_search_outcome(
-            search::tags_87_on(eng, l, tpl, search_seed, resume_cp, control, cap)?,
-            |found| {
-                let tx = l.assemble_as(&found.tx, funding, &found.sol, mode)?;
-                gate::verify_tags_87_as(l.public(), funding, &tx, mode)
-                    .map_err(|e| gate_rejected("tags-87", &e))?;
-                Ok(tx)
-            },
+        VaultLock::TagsH256(l) if req.truc => search_tags_h256_truc_on(
+            eng,
+            l,
+            req.kind.id(),
+            funding,
+            payments,
+            mode,
+            tpl.width(),
+            search_seed,
+            resume_cp,
+            control,
+            cap,
         ),
         VaultLock::TagsH256(l) => finalize_search_outcome(
             search::tags_h256_on(eng, l, tpl, search_seed, resume_cp, control, cap)?,
@@ -1482,6 +1879,15 @@ fn execute_search_and_assemble(
                 let tx = l.assemble(&found.tx, funding, &found.choice)?;
                 gate::verify_legacy(l.public(), funding, &tx)
                     .map_err(|e| gate_rejected("legacy", &e))?;
+                Ok(tx)
+            },
+        ),
+        VaultLock::LegacyH256(l) => finalize_search_outcome(
+            search::legacy_h256_on(eng, l, tpl, search_seed, resume_cp, control, cap)?,
+            |found| {
+                let tx = l.assemble(&found.tx, funding, &found.choice)?;
+                gate::verify_legacy_h256(l.public(), funding, &tx)
+                    .map_err(|e| gate_rejected("legacy-124-h256", &e))?;
                 Ok(tx)
             },
         ),
@@ -1513,9 +1919,10 @@ fn broadcast_signed_tx(
         }
         Family::Legacy => {
             let relay = relay.ok_or_else(|| {
-                RecoverError::InvalidInput(
-                    "broadcasting a legacy-124 spend requires a Slipstream relay".to_owned(),
-                )
+                RecoverError::InvalidInput(format!(
+                    "broadcasting a {} spend requires a Slipstream relay",
+                    req.kind.id()
+                ))
             })?;
             let submitted = relay.submit_tx(signed_tx)?;
             (submitted, format!("slipstream ({})", relay.origin()))
@@ -1552,35 +1959,70 @@ fn verify_signed_tx_with_lock(
     let funding = Funding::from_tx(funding_tx, funding_vout)?;
     let mode = SpendMode::of_tx(spend_tx, kind.family());
 
+    let mut is_truc = false;
     match lock {
         VaultLock::Pins(pins_lock) => {
             gate::verify_pins_as(pins_lock.public(), &funding, spend_tx, mode).map_err(|e| {
                 RecoverError::SafetyCheck(format!("pins spend gate verification failed: {e}"))
             })?;
         }
-        VaultLock::TagsV2(v2_lock) => {
-            gate::verify_tags_v2_as(v2_lock.public(), &funding, spend_tx, mode).map_err(|e| {
-                RecoverError::SafetyCheck(format!("tags-80-v2 spend gate verification failed: {e}"))
-            })?;
-        }
-        VaultLock::Tags87(t87_lock) => {
-            gate::verify_tags_87_as(t87_lock.public(), &funding, spend_tx, mode).map_err(|e| {
-                RecoverError::SafetyCheck(format!("tags-87 spend gate verification failed: {e}"))
-            })?;
-        }
         VaultLock::TagsH256(h256_lock) => {
-            gate::verify_tags_h256_as(h256_lock.public(), &funding, spend_tx, mode).map_err(
-                |e| {
+            if spend_tx.version == TRUC_VERSION {
+                truc::verify_tags_h256_truc_as(h256_lock.public(), &funding, spend_tx, mode, true)
+                    .map_err(|e| {
+                        RecoverError::SafetyCheck(format!(
+                            "{} TRUC v3 spend gate verification failed: {e}",
+                            kind.id()
+                        ))
+                    })?;
+                truc::check_truc_package(
+                    TrucPolicy::Core28,
+                    spend_tx,
+                    funding.amount(),
+                    h256_lock.public().layout.sighash_type,
+                    None,
+                )
+                .map_err(|e| {
                     RecoverError::SafetyCheck(format!(
-                        "{} spend gate verification failed: {e}",
+                        "{} TRUC v3 Core 28 policy check failed: {e}",
                         kind.id()
                     ))
-                },
-            )?;
+                })?;
+                truc::check_truc_package(
+                    TrucPolicy::Core29,
+                    spend_tx,
+                    funding.amount(),
+                    h256_lock.public().layout.sighash_type,
+                    None,
+                )
+                .map_err(|e| {
+                    RecoverError::SafetyCheck(format!(
+                        "{} TRUC v3 Core 29 policy check failed: {e}",
+                        kind.id()
+                    ))
+                })?;
+                is_truc = true;
+            } else {
+                gate::verify_tags_h256_as(h256_lock.public(), &funding, spend_tx, mode).map_err(
+                    |e| {
+                        RecoverError::SafetyCheck(format!(
+                            "{} spend gate verification failed: {e}",
+                            kind.id()
+                        ))
+                    },
+                )?;
+            }
         }
         VaultLock::Legacy(legacy_lock) => {
             gate::verify_legacy(legacy_lock.public(), &funding, spend_tx).map_err(|e| {
                 RecoverError::SafetyCheck(format!("legacy spend gate verification failed: {e}"))
+            })?;
+        }
+        VaultLock::LegacyH256(legacy_lock) => {
+            gate::verify_legacy_h256(legacy_lock.public(), &funding, spend_tx).map_err(|e| {
+                RecoverError::SafetyCheck(format!(
+                    "legacy-124-h256 spend gate verification failed: {e}"
+                ))
             })?;
         }
     }
@@ -1603,6 +2045,7 @@ fn verify_signed_tx_with_lock(
         vsize,
         fee_sats,
         spend_mode: mode.id().to_owned(),
+        truc: is_truc,
         verified: true,
     })
 }
